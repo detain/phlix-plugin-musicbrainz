@@ -272,4 +272,116 @@ final class MusicBrainzApiTest extends TestCase
         $elapsed = ($callTimes[1] - $callTimes[0]) * 1000;
         $this->assertGreaterThanOrEqual(90, $elapsed);
     }
+
+    /**
+     * phlix-musicbrainz-004 (High): every request site must hand the
+     * configured User-Agent to the transport. Three legs share the header
+     * construction — the JSON lookup leg (private get()), the Cover Art
+     * Archive listing leg (getCoverArt()) and the image-bytes leg
+     * (fetchImage(), reached through getFrontCover()). A dropped header is
+     * invisible to a throwing fake: the API layer collapses \Throwable into
+     * null/[ ] exactly as it swallows a real transport fault, so a fake
+     * that asserted or threw would BE the blind spot it guards. This pin
+     * instead RECORDS every outbound header set and asserts over the
+     * recording after the exchange has completed normally.
+     */
+    public function testEveryRequestSiteHandsTheTransportTheConfiguredUserAgent(): void
+    {
+        $userAgent = 'Test/1.0 (test@example.com)';
+        $artistMbid = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $releaseMbid = '46e86bb0-da81-fc70-4f3a-17ae0ab7c8e2';
+
+        $client = new UserAgentRecordingClient();
+        $client->expectUserAgent = $userAgent;
+
+        $api = new MusicBrainzApi($client, $userAgent, 0);
+
+        $artist = $api->getArtist($artistMbid);
+        $coverArt = $api->getCoverArt($releaseMbid);
+        $front = $api->getFrontCover($releaseMbid);
+
+        // The exchanges must SUCCEED while the violation is caught from the
+        // recording — catching the bug without changing the observable
+        // outcome is the whole point of the record-then-assert shape.
+        $this->assertSame($artistMbid, $artist['id'] ?? null);
+        $this->assertIsArray($coverArt);
+        $this->assertCount(2, $coverArt);
+        $this->assertSame(base64_encode('FAKE-IMAGE-BYTES'), $front);
+
+        // Vacuity guard: all three site families must actually have reached
+        // the transport, or "zero violations" would only prove nothing was
+        // dialed.
+        $this->assertContains('https://musicbrainz.org/ws/2/artist/' . $artistMbid, $client->urls());
+        $this->assertContains('https://coverartarchive.org/release/' . $releaseMbid, $client->urls());
+        $this->assertContains('https://coverartarchive.org/release/' . $releaseMbid . '/front-250.jpg', $client->urls());
+
+        $this->assertSame([], $client->violations, implode('; ', $client->violations));
+    }
+}
+
+/**
+ * Header-capturing transport double for the User-Agent hand-off pin
+ * (phlix-musicbrainz-004).
+ *
+ * A named fixture living in this test file on purpose: sibling steps
+ * (S-musicbrainz-04/08/18) grow this same double — rate-signal routing,
+ * conditional-GET legs — instead of minting near-duplicate anonymous
+ * fakes per concern.
+ *
+ * Records every (url, headers) pair and every strict User-Agent violation
+ * ((headers['User-Agent'] ?? null) !== the configured string, so both a
+ * dropped key and a drifted value convict), while routing canned bodies
+ * that let each leg's public result complete unchanged.
+ */
+final class UserAgentRecordingClient implements HttpClientInterface
+{
+    public string $expectUserAgent = '';
+
+    /** @var list<array{url: string, headers: array<array-key, mixed>}> */
+    public array $calls = [];
+
+    /** @var list<string> */
+    public array $violations = [];
+
+    /** @return list<string> */
+    public function urls(): array
+    {
+        return array_column($this->calls, 'url');
+    }
+
+    public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+    {
+        $this->calls[] = ['url' => $url, 'headers' => $headers];
+
+        if (($headers['User-Agent'] ?? null) !== $this->expectUserAgent) {
+            $this->violations[] = sprintf(
+                '%s dialed with User-Agent %s instead of the configured string',
+                $url,
+                var_export($headers['User-Agent'] ?? null, true),
+            );
+        }
+
+        if (str_starts_with($url, 'https://coverartarchive.org/release/') && str_ends_with($url, '.jpg')) {
+            return HttpResponse::fromBody('FAKE-IMAGE-BYTES');
+        }
+
+        if (str_starts_with($url, 'https://coverartarchive.org/release/')) {
+            return HttpResponse::fromBody((string) json_encode([
+                'images' => [
+                    ['front' => true, 'image' => $url . '/front-250.jpg'],
+                    ['front' => false, 'image' => $url . '/back-250.jpg'],
+                ],
+            ]));
+        }
+
+        if (str_starts_with($url, 'https://musicbrainz.org/ws/2/artist/')) {
+            return HttpResponse::fromBody((string) json_encode([
+                'id' => '54736453-1283-7eb6-02ab-1bae8501ee4c',
+                'name' => 'Test Artist',
+                'sort-name' => 'Artist, Test',
+            ]));
+        }
+
+        return HttpResponse::failure();
+    }
 }
