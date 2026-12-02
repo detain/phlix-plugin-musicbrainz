@@ -52,9 +52,12 @@ if (!class_exists(\Phlix\Media\Library\ItemRepository::class)) {
  * Stub for host-supplied Phlix\Media\Library\MediaItem class.
  *
  * Mirrors the pattern used in other plugin tests. The promoted properties are
- * readonly so this runtime stub and the phpstan-side tests/Stub/PhlixMediaItem
- * agree on the mirrored shape (the zero-baseline scheme promises verbatim
- * signatures); src/ and tests/ only ever read items, never mutate them.
+ * readonly and fromRow() carries the host's `metadata_json` decode law (JSON
+ * string decoded to a string-keyed array; every scalar fallback is '' — see
+ * phlix-server MediaItem::fromRow) so this runtime stub and the phpstan-side
+ * tests/Stub/PhlixMediaItem agree on the mirrored shape (the zero-baseline
+ * scheme promises verbatim signatures; re-anchored by S-musicbrainz-23);
+ * src/ and tests/ only ever read items, never mutate them.
  */
 if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
     final class MediaItemStubForMusicBrainz
@@ -70,12 +73,23 @@ if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
 
         public static function fromRow(array $row): self
         {
-            $metadata = is_array($row['metadata'] ?? null) ? $row['metadata'] : [];
+            $metadata = [];
+            $rawJson = $row['metadata_json'] ?? null;
+            if (is_string($rawJson)) {
+                $decoded = json_decode($rawJson, true);
+                if (is_array($decoded)) {
+                    foreach ($decoded as $key => $value) {
+                        if (is_string($key)) {
+                            $metadata[$key] = $value;
+                        }
+                    }
+                }
+            }
 
             return new self(
                 id: is_string($row['id'] ?? null) ? $row['id'] : '',
                 name: is_string($row['name'] ?? null) ? $row['name'] : '',
-                type: is_string($row['type'] ?? null) ? $row['type'] : 'music',
+                type: is_string($row['type'] ?? null) ? $row['type'] : '',
                 path: is_string($row['path'] ?? null) ? $row['path'] : '',
                 metadata: $metadata,
             );
@@ -83,19 +97,4 @@ if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
     }
 
     class_alias(MediaItemStubForMusicBrainz::class, \Phlix\Media\Library\MediaItem::class);
-}
-
-/**
- * Stub for host-supplied Phlix\Shared\Plugin\LifecycleInterface.
- */
-if (!interface_exists(\Phlix\Shared\Plugin\LifecycleInterface::class)) {
-    interface LifecycleInterfaceStub
-    {
-        public function configure(array $settings): void;
-        public function onEnable(\Psr\Container\ContainerInterface $container): void;
-        public function onDisable(): void;
-        public function subscribedEvents(): array;
-    }
-
-    class_alias(LifecycleInterfaceStub::class, \Phlix\Shared\Plugin\LifecycleInterface::class);
 }

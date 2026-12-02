@@ -194,7 +194,7 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
             'name' => 'Test Track',
             'type' => 'track',
             'path' => '/music/a.flac',
-            'metadata' => ['artist' => 'Test Artist'],
+            'metadata_json' => json_encode(['artist' => 'Test Artist']),
         ]);
 
         // The persistence consequence: update() called once, writing a
@@ -229,7 +229,7 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
             'name' => 'Nonexistent Track',
             'type' => 'track',
             'path' => '/music/a.flac',
-            'metadata' => [],
+            'metadata_json' => json_encode([]),
         ]);
         $repo->expects($this->never())->method('update');
 
@@ -256,7 +256,7 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
             'name' => 'Test Track',
             'type' => 'track',
             'path' => '/music/a.flac',
-            'metadata' => [
+            'metadata_json' => json_encode([
                 'artist' => 'Test Artist',
                 'musicbrainz' => [
                     'artist' => ['name' => 'Prior Artist'],
@@ -264,7 +264,7 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
                     'tracks' => ['title' => 'Old Track'],
                     'album_art' => true,
                 ],
-            ],
+            ]),
         ]);
 
         $repo->expects($this->once())
@@ -311,12 +311,12 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
             'name' => 'Test Track',
             'type' => 'track',
             'path' => '/music/a.flac',
-            'metadata' => [
+            'metadata_json' => json_encode([
                 'artist' => ['First Name', 'Second Name'],
                 'album' => 42,
                 'duration' => ['not', 'a', 'number'],
                 'isrc' => ['USRC12345678'],
-            ],
+            ]),
         ]);
         $repo->expects($this->never())->method('update');
 

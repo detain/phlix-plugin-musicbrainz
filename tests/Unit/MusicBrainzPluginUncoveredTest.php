@@ -231,7 +231,7 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
             'name' => 'Test Video',
             'type' => 'video',
             'path' => '/path/to/video.mp4',
-            'metadata' => [],
+            'metadata_json' => json_encode([]),
         ]);
         $property->setValue($plugin, $mockRepo);
 
@@ -258,7 +258,7 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
             'name' => '',  // Empty title
             'type' => 'track',
             'path' => '/path/to/track.mp3',
-            'metadata' => [],
+            'metadata_json' => json_encode([]),
         ]);
         $property->setValue($plugin, $mockRepo);
 
