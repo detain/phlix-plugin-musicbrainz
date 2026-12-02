@@ -21,7 +21,6 @@ use Phlix\Plugin\MusicBrainz\MusicBrainzSettings;
 
 final class MetadataEnricherBoundaryTest extends TestCase
 {
-
     protected function setUp(): void
     {
         parent::setUp();
@@ -235,5 +234,44 @@ final class MetadataEnricherBoundaryTest extends TestCase
         $this->assertCount(50, $result->artistData['tags']);
         $this->assertSame(128, strlen($result->artistData['tags'][0]));
         $this->assertSame([], $result->artistData['genres']);
+    }
+
+    /**
+     * M-MUSICBRAINZ-011: a hostile `artist-credit` payload of 100000 rows
+     * (preceded by junk rows that must NOT consume budget) persists at most
+     * 50 parsed rows and a display string within its codepoint budget —
+     * parity with the nameList 50-item remote-shape law of the same class.
+     */
+    public function testHundredThousandRowArtistCreditIsBounded(): void
+    {
+        $urls = [];
+        $rows = [];
+        for ($i = 0; $i < 50; $i++) {
+            $rows[] = 'not-a-row';
+        }
+        for ($i = 0; $i < 100000; $i++) {
+            $rows[] = ['name' => 'Artist ' . $i, 'joinphrase' => ', '];
+        }
+
+        $result = $this->enricher([
+            '/recording' => (string)json_encode([
+                'recordings' => [[
+                    'id' => 'rec-1',
+                    'title' => 'Flooded Credits',
+                    'score' => 100,
+                    'artist-credit' => $rows,
+                    'releases' => [],
+                ]],
+            ]),
+        ], $urls)->enrich('Flooded Credits');
+
+        $credits = $result->trackData['artist_credits'];
+        $this->assertCount(50, $credits, 'Persisted credit rows must cap at 50.');
+        $this->assertSame('Artist 0', $credits[0]['name'], 'Junk rows must not consume budget.');
+        $this->assertSame('Artist 49', $credits[49]['name']);
+
+        $display = (string)$result->trackData['artist_credit_display'];
+        $this->assertLessThanOrEqual(4096, strlen($display), 'Display string must stay within its budget.');
+        $this->assertStringNotContainsString('Artist 50', $display);
     }
 }

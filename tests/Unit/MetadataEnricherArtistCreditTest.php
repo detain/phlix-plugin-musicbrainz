@@ -9,7 +9,8 @@
  * row to the next. Reading only row [0] silently attributed "Queen feat.
  * David Bowie" to Queen alone. These tests pin the full list and its display
  * rendering on both the recording and the release extraction paths, plus the
- * hostile-shape degradation law of the boundary parser.
+ * hostile-shape degradation law of the boundary parser and the remote-shape
+ * budgets (50-row cap, display-string clip — M-MUSICBRAINZ-011).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -176,5 +177,66 @@ final class MetadataEnricherArtistCreditTest extends TestCase
 
         $this->assertSame([], $result->trackData['artist_credits']);
         $this->assertNull($result->trackData['artist_credit_display']);
+    }
+
+    /**
+     * M-MUSICBRAINZ-011: the row cap keeps the FIRST 50 parsed rows in
+     * MusicBrainz's own order — deterministic truncation, same counting
+     * posture as nameList (unparseable rows never consume budget).
+     */
+    public function testCreditRowsAreCappedKeepingLeadingRowsDeterministically(): void
+    {
+        $rows = [];
+        for ($i = 0; $i < 60; $i++) {
+            $rows[] = ['name' => 'Artist ' . $i, 'joinphrase' => ', '];
+        }
+
+        $result = $this->enricher([
+            '/recording' => json_encode(['recordings' => [[
+                'id' => 'rec-credit-5',
+                'title' => 'Long Credit List',
+                'score' => 100,
+                'artist-credit' => $rows,
+                'releases' => [],
+            ]]], JSON_THROW_ON_ERROR),
+        ])->enrich('Long Credit List');
+
+        $credits = $result->trackData['artist_credits'];
+        $this->assertCount(50, $credits, 'Only the leading 50 rows may persist.');
+        $this->assertSame('Artist 0', $credits[0]['name']);
+        $this->assertSame('Artist 49', $credits[49]['name']);
+
+        $display = (string)$result->trackData['artist_credit_display'];
+        $this->assertStringContainsString('Artist 49', $display);
+        $this->assertStringNotContainsString('Artist 50', $display, 'Dropped rows must not leak into the display.');
+    }
+
+    /**
+     * M-MUSICBRAINZ-011: even when every row survives the row cap at its own
+     * field cap (256 codepoints), the joined display string is clipped to
+     * its budget as a deterministic prefix — a hostile payload can never
+     * mint a multi-KB display string.
+     */
+    public function testDisplayStringIsClippedToItsBudgetAsDeterministicPrefix(): void
+    {
+        $rows = [];
+        for ($i = 0; $i < 50; $i++) {
+            $rows[] = ['name' => str_repeat('n', 300), 'joinphrase' => null];
+        }
+
+        $result = $this->enricher([
+            '/recording' => json_encode(['recordings' => [[
+                'id' => 'rec-credit-6',
+                'title' => 'Massive Names',
+                'score' => 100,
+                'artist-credit' => $rows,
+                'releases' => [],
+            ]]], JSON_THROW_ON_ERROR),
+        ])->enrich('Massive Names');
+
+        $this->assertCount(50, $result->trackData['artist_credits']);
+        $display = (string)$result->trackData['artist_credit_display'];
+        $this->assertSame(4096, strlen($display), 'Display must be clipped at the codepoint budget.');
+        $this->assertSame(str_repeat('n', 4096), $display, 'Clipping must be the prefix, not a reshuffle.');
     }
 }

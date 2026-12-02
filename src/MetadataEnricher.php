@@ -326,6 +326,19 @@ final class MetadataEnricher
     }
 
     /**
+     * Remote-shape budgets for `artist-credit` (M-MUSICBRAINZ-011): at most
+     * this many rows are parsed into the persisted structure, and the joined
+     * display string never exceeds this many codepoints. Mirrors the 50-item
+     * budget of {@see self::nameList()} — the endpoint is untrusted, and
+     * without a cap a hostile payload under the transport's 16 MiB JSON
+     * budget could carry hundreds of thousands of rows and turn the
+     * persisted `metadata_json` shape (and the display string) into
+     * unbounded memory.
+     */
+    private const MAX_ARTIST_CREDIT_ROWS = 50;
+    private const MAX_ARTIST_CREDIT_DISPLAY = 4096;
+
+    /**
      * Parse the complete MusicBrainz `artist-credit` list.
      *
      * Each row carries a display `name` ("credited-as" when it differs from
@@ -333,6 +346,12 @@ final class MetadataEnricher
      * `joinphrase` linking the row to the next. Hostile shapes parse away
      * the same way every other inbound value does (scrubbed, capped, null
      * when unparseable).
+     *
+     * Truncation law: the first {@see self::MAX_ARTIST_CREDIT_ROWS} PARSED
+     * rows win, in MusicBrainz's own order, and unparseable rows never
+     * consume budget — the same counting posture as
+     * {@see self::nameList()}. Dropping happens after that many rows are
+     * collected, so the kept prefix is deterministic for any input.
      *
      * @param array<string, mixed> $node Recording or release entity.
      *
@@ -344,6 +363,9 @@ final class MetadataEnricher
 
         $credits = [];
         foreach ($rows as $row) {
+            if (count($credits) >= self::MAX_ARTIST_CREDIT_ROWS) {
+                break;
+            }
             if (!is_array($row)) {
                 continue;
             }
@@ -390,6 +412,13 @@ final class MetadataEnricher
      * Render the parsed credit rows as the full display string MusicBrainz
      * itself shows ("Queen feat. David Bowie"), null when nothing survives.
      *
+     * The rows arriving here are already row-capped by
+     * {@see self::artistCredits()}, but the joined string still gets its own
+     * codepoint ceiling (M-MUSICBRAINZ-011): truncation is the deterministic
+     * PREFIX, capped the same two-sided way {@see self::strValue()} caps a
+     * single field (unicode prefix when the string is valid UTF-8, byte
+     * prefix on the scrub-fallback shape).
+     *
      * @param list<array{name: ?string, mbid: ?string, joinphrase: ?string}> $credits
      */
     private static function artistCreditDisplay(array $credits): ?string
@@ -400,6 +429,12 @@ final class MetadataEnricher
         }
 
         $line = trim($line);
+
+        if (preg_match('/^.{0,' . self::MAX_ARTIST_CREDIT_DISPLAY . '}/u', $line, $match) === 1) {
+            $line = $match[0];
+        } else {
+            $line = substr($line, 0, self::MAX_ARTIST_CREDIT_DISPLAY);
+        }
 
         return $line === '' ? null : $line;
     }
