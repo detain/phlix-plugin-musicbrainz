@@ -87,15 +87,6 @@ final class MusicBrainzApi
     /** @var int Never park a caller longer than this on a rate-limit signal */
     private const MAX_BACKOFF_MS = 60000;
 
-    /**
-     * Shared cap (M-MUSICBRAINZ-40, codepoints) for every untrusted value
-     * placed in log context — refused MBIDs, dialed image URLs, remote
-     * Locations. One bound instead of hand-tuned per-site substrs that
-     * drift; the refusal echo stays diagnostic while never bloating the
-     * sink or smuggling an unbounded hostile string.
-     */
-    private const LOG_VALUE_MAX_CHARS = 256;
-
     /** @var int Conditional-GET (ETag) memo capacity, FIFO-evicted */
     private const ETAG_CACHE_SIZE = 256;
 
@@ -391,7 +382,7 @@ final class MusicBrainzApi
             // indistinguishable from genuine misses.
             if ($response->status === null) {
                 $this->logger->warning('MusicBrainz: transport failure (request did not complete)', [
-                    'target' => self::logSafe($url),
+                    'target' => Log::logSafe($url),
                 ]);
             }
 
@@ -472,7 +463,7 @@ final class MusicBrainzApi
 
         if ($response->isTooLarge()) {
             $this->logger->warning('MusicBrainz: refused oversized JSON response (transport size abort)', [
-                'target' => self::logSafe($url),
+                'target' => Log::logSafe($url),
                 'cap' => self::MAX_JSON_RESPONSE_BYTES,
             ]);
 
@@ -484,7 +475,7 @@ final class MusicBrainzApi
         // the ETag memo and before any caller json_decode()s it.
         if ($response->body !== null && strlen($response->body) > self::MAX_JSON_RESPONSE_BYTES) {
             $this->logger->warning('MusicBrainz: refused oversized JSON body (delivered over budget)', [
-                'target' => self::logSafe($url),
+                'target' => Log::logSafe($url),
                 'bytes' => strlen($response->body),
                 'cap' => self::MAX_JSON_RESPONSE_BYTES,
             ]);
@@ -542,7 +533,7 @@ final class MusicBrainzApi
         if ($failedStatus !== null && $failedStatus >= 400) {
             $this->logger->warning('MusicBrainz: HTTP failure (completed error status)', [
                 'status' => $failedStatus,
-                'target' => self::logSafe($url),
+                'target' => Log::logSafe($url),
             ]);
         }
 
@@ -776,7 +767,10 @@ final class MusicBrainzApi
         } catch (\Throwable $e) {
             $this->logger->warning('MusicBrainz: failed to fetch cover art', [
                 'release_mbid' => $releaseMbid,
-                'error' => $e->getMessage(),
+                // phlix-musicbrainz-031: exception messages can carry
+                // upstream URL/response fragments — same fence as every
+                // other untrusted log value.
+                'error' => Log::logSafe($e->getMessage()),
             ]);
 
             return null;
@@ -937,7 +931,7 @@ final class MusicBrainzApi
         while (true) {
             if (!self::isSafeCoverArtUrl($current)) {
                 $this->logger->warning('MusicBrainz: refused image URL outside coverartarchive.org', [
-                    'url' => self::logSafe($current),
+                    'url' => Log::logSafe($current),
                 ]);
 
                 return null;
@@ -951,8 +945,11 @@ final class MusicBrainzApi
                 $this->observeRateSignals($response);
             } catch (\Throwable $e) {
                 $this->logger->warning('MusicBrainz: failed to fetch image', [
-                    'url' => self::logSafe($current),
-                    'error' => $e->getMessage(),
+                    'url' => Log::logSafe($current),
+                    // phlix-musicbrainz-031: the URL next to this field is
+                    // fenced; the transport's exception text was not — a
+                    // PSR-7 error can embed the Location it failed on.
+                    'error' => Log::logSafe($e->getMessage()),
                 ]);
 
                 return null;
@@ -964,7 +961,7 @@ final class MusicBrainzApi
                 // Wording mirrors the JSON pair so the two refusal legs stay
                 // distinguishable in a log sink.
                 $this->logger->warning('MusicBrainz: refused oversized cover image response (transport size abort)', [
-                    'url' => self::logSafe($current),
+                    'url' => Log::logSafe($current),
                     'cap' => self::MAX_IMAGE_RESPONSE_BYTES,
                 ]);
 
@@ -995,7 +992,7 @@ final class MusicBrainzApi
             // that deliver an over-budget body anyway.
             if (strlen($response->body) > self::MAX_IMAGE_RESPONSE_BYTES) {
                 $this->logger->warning('MusicBrainz: refused oversized cover image body (delivered over budget)', [
-                    'url' => self::logSafe($current),
+                    'url' => Log::logSafe($current),
                     'bytes' => strlen($response->body),
                     'cap' => self::MAX_IMAGE_RESPONSE_BYTES,
                 ]);
@@ -1018,7 +1015,7 @@ final class MusicBrainzApi
     {
         if ($hops >= self::MAX_IMAGE_REDIRECT_HOPS) {
             $this->logger->warning('MusicBrainz: refused cover image redirect chain beyond hop limit', [
-                'url' => self::logSafe($current),
+                'url' => Log::logSafe($current),
                 'limit' => self::MAX_IMAGE_REDIRECT_HOPS,
             ]);
 
@@ -1030,8 +1027,8 @@ final class MusicBrainzApi
 
         if ($target === null || !self::isSafeCoverArtUrl($target)) {
             $this->logger->warning('MusicBrainz: refused image redirect outside coverartarchive.org', [
-                'from' => self::logSafe($current),
-                'to' => self::logSafe($location),
+                'from' => Log::logSafe($current),
+                'to' => Log::logSafe($location),
             ]);
 
             return null;
@@ -1105,38 +1102,6 @@ final class MusicBrainzApi
     }
 
     /**
-     * Parse an untrusted string for log context (M-MUSICBRAINZ-40): strip
-     * Unicode control/format characters (C0/C1, DEL, zero-width and bidi
-     * marks — the payload shapes that forge adjacent lines or spoof a sink
-     * render), trim, then cap at $cap codepoints. Refused MBIDs, dialed
-     * image URLs and remote Locations are attacker-influenced at the
-     * boundary — the same inputs the gate and the host fence exist to
-     * police — so the log may quote them only in this sanitized shape.
-     * Same discipline MetadataEnricher::strValue() applies to persisted
-     * values; unlike that parser this one always returns a string (an empty
-     * render is a legitimate log fact, not a missing one). The cap is a
-     * codepoint bound, so multi-byte payloads can no longer smuggle past a
-     * byte-wise substr.
-     */
-    private static function logSafe(string $value, int $cap = self::LOG_VALUE_MAX_CHARS): string
-    {
-        $scrubbed = preg_replace('/[\p{Cc}\p{Cf}]/u', '', $value);
-        if ($scrubbed === null) {
-            // Invalid UTF-8 — preg refuses the /u pass. The byte-level C0/C1
-            // scrub is the honest fallback; it may leave a mangled shape but
-            // never a control byte, which is the property the log needs.
-            $scrubbed = preg_replace('/[\x00-\x1F\x7F]/', '', $value) ?? '';
-        }
-
-        $trimmed = trim($scrubbed);
-        if (preg_match('/^.{0,' . $cap . '}/u', $trimmed, $cut) === 1) {
-            return $cut[0];
-        }
-
-        return substr($trimmed, 0, $cap);
-    }
-
-    /**
      * Narrow a json_decode(..., true) result to an array: an array passes
      * through unchanged, any other shape (scalar, null) collapses to [].
      * No per-key filtering happens here — assoc decode already yields only
@@ -1205,7 +1170,7 @@ final class MusicBrainzApi
             // M-MUSICBRAINZ-40: scrubbed, and kept at this site's own 96-
             // codepoint bound (a valid MBID is 36; the refusal echo is
             // diagnostic context, not a place to replay hostile payloads).
-            'mbid' => self::logSafe($mbid, 96),
+            'mbid' => Log::logSafe($mbid, 96),
         ]);
 
         return false;
@@ -1255,7 +1220,9 @@ final class MusicBrainzApi
         } catch (\Throwable $e) {
             $this->logger->warning('MusicBrainz: API request failed', [
                 'path' => $path,
-                'error' => $e->getMessage(),
+                // phlix-musicbrainz-031: fence the exception text like the
+                // funnel's target/path fields already are.
+                'error' => Log::logSafe($e->getMessage()),
             ]);
 
             return [];

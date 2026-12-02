@@ -66,9 +66,6 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      */
     private const MUSIC_TYPES = ['track', 'album', 'music', 'audio'];
 
-    /** Codepoint cap for file/operator-derived strings written to the log. */
-    private const LOG_VALUE_MAX_CHARS = 256;
-
     private ?ItemRepository $itemRepository = null;
     private LoggerInterface $logger;
     private MusicBrainzSettings $settings;
@@ -173,7 +170,7 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         $this->itemRepository = $itemRepo instanceof ItemRepository ? $itemRepo : null;
 
         $this->logger->info('MusicBrainz: plugin enabled', [
-            'user_agent' => self::logSafe($this->settings->userAgent),
+            'user_agent' => Log::logSafe($this->settings->userAgent),
             'auto_enrich' => $this->settings->autoEnrich,
             'fetch_album_art' => $this->settings->fetchAlbumArt,
             'search_depth' => $this->settings->searchDepth,
@@ -294,7 +291,10 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
             // would otherwise die silently and the queue would stagnate.
             $this->logger->error('MusicBrainz: enrichment leg failed; item dropped, drain continues', [
                 'media_item_id' => $itemId,
-                'error' => $throwable->getMessage(),
+                // phlix-musicbrainz-031: a poisoned-leg exception can embed
+                // hostile file-derived bytes; fence it like every other
+                // untrusted log value.
+                'error' => Log::logSafe($throwable->getMessage()),
             ]);
         }
 
@@ -353,7 +353,7 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
 
             $this->logger->info('MusicBrainz: enriched media item', [
                 'media_item_id' => $itemId,
-                'title' => self::logSafe($title),
+                'title' => Log::logSafe($title),
                 'has_artist' => !empty($result->artistData),
                 'has_album' => !empty($result->albumData),
                 'has_tracks' => !empty($result->trackData),
@@ -404,25 +404,6 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         $metadata['musicbrainz'] = $enriched;
 
         $this->itemRepository->update($itemId, ['metadata_json' => $metadata]);
-    }
-
-    /**
-     * Scrub a file-derived / operator-supplied string for the log sink:
-     * strip Cc/Cf (newline log-forging, bidi overrides) and cap codepoints.
-     */
-    private static function logSafe(string $value, int $cap = self::LOG_VALUE_MAX_CHARS): string
-    {
-        $scrubbed = preg_replace('/[\p{Cc}\p{Cf}]/u', '', $value);
-        if ($scrubbed === null) {
-            $scrubbed = preg_replace('/[\x00-\x1F\x7F]/', '', $value) ?? '';
-        }
-
-        $trimmed = trim($scrubbed);
-        if (preg_match('/^.{0,' . $cap . '}/u', $trimmed, $cut) === 1) {
-            return $cut[0];
-        }
-
-        return substr($trimmed, 0, $cap);
     }
 
     /**

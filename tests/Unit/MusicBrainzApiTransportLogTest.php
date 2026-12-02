@@ -330,18 +330,29 @@ final class MusicBrainzApiTransportLogTest extends TestCase
         $this->assertLessThanOrEqual(96, mb_strlen($logged), 'The MBID echo stays within its bound.');
     }
 
+    private function poisonMessage(): string
+    {
+        // phlix-musicbrainz-031 fixture: a transport exception quoting the
+        // hostile bytes it tripped on — ANSI noise, a forged log line, a
+        // NUL, and far past any cap.
+        return "\x1b[31mboom\x1b[0m\r\n2026-01-01 ERROR forged \x00" . str_repeat('p', 400);
+    }
+
     public function testImageUrlOnTheExceptionPathIsScrubbedAndCapped(): void
     {
         // The finding's "worse" half: the fetchImage catch branch logged the
         // full URL argument RAW — no cap at all — while the refusal branch
         // 14 lines above capped to 256. A listing naming a huge (or
         // control-byte-laden) on-allowlist path bloated the sink freely.
+        // phlix-musicbrainz-031 widens the same law to the catch's OTHER
+        // field: the exception text is now fenced too.
         $hugePath = 'https://coverartarchive.org/release/' . str_repeat('x', 5000) . '/image.bin';
         $listing = json_encode(['images' => [['front' => true, 'image' => $hugePath]]], JSON_THROW_ON_ERROR);
 
+        $poison = $this->poisonMessage();
         $logger = $this->recordingLogger();
-        $client = new class ($listing, $hugePath) implements HttpClientInterface {
-            public function __construct(private string $listing, private string $hugePath)
+        $client = new class ($listing, $hugePath, $poison) implements HttpClientInterface {
+            public function __construct(private string $listing, private string $hugePath, private string $poison)
             {
             }
 
@@ -351,7 +362,7 @@ final class MusicBrainzApiTransportLogTest extends TestCase
                     return HttpResponse::fromBody($this->listing);
                 }
 
-                throw new \RuntimeException('scripted transport throw on the image leg');
+                throw new \RuntimeException($this->poison);
             }
         };
         $api = new MusicBrainzApi(
@@ -379,6 +390,77 @@ final class MusicBrainzApiTransportLogTest extends TestCase
             'The exception-path URL echo is capped like the refusal branch.'
         );
         $this->assertStringStartsWith('https://coverartarchive.org/', $logged);
+
+        $error = (string)$caught[0]['context']['error'];
+        $this->assertSame(
+            0,
+            preg_match('/[\x00-\x1F\x7F\p{Cf}]/u', $error) ?: 0,
+            'The transport exception text is fenced, not echoed raw.'
+        );
+        $this->assertSame(256, mb_strlen($error), 'The error field shares the 256-codepoint cap.');
+        $this->assertStringContainsString('boom', $error);
+    }
+
+    public function testCoverArtExceptionIsScrubbedAndCapped(): void
+    {
+        // phlix-musicbrainz-031: the getCoverArt catch logged getMessage()
+        // raw. A poisoned archive URL surfacing through the transport must
+        // arrive at the sink fenced like every other untrusted field.
+        $logger = $this->recordingLogger();
+        $poison = $this->poisonMessage();
+        $api = $this->api(
+            function (int $n, string $url) use ($poison): HttpResponse {
+                throw new \RuntimeException($poison);
+            },
+            $logger
+        );
+
+        $this->assertNull($api->getCoverArt('f1409172-1d05-42d5-83ea-f703bb3beedb'));
+
+        $caught = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => str_contains($r['message'], 'failed to fetch cover art')
+        ));
+        $this->assertCount(1, $caught, 'The cover-art catch leaves exactly its one line.');
+
+        $error = (string)$caught[0]['context']['error'];
+        $this->assertSame(
+            0,
+            preg_match('/[\x00-\x1F\x7F\p{Cf}]/u', $error) ?: 0,
+            'A raw getMessage() would leave ESC/CR/LF/NUL in the sink.'
+        );
+        $this->assertSame(256, mb_strlen($error), 'The error field shares the 256-codepoint cap.');
+    }
+
+    public function testFunnelExceptionIsScrubbedAndCapped(): void
+    {
+        // phlix-musicbrainz-031: the get() funnel catch logged getMessage()
+        // raw on the every-lookup path — the highest-volume line in the
+        // plugin's sink. Same fence law, measured through a search leg.
+        $logger = $this->recordingLogger();
+        $poison = $this->poisonMessage();
+        $api = $this->api(
+            function (int $n, string $url) use ($poison): HttpResponse {
+                throw new \RuntimeException($poison);
+            },
+            $logger
+        );
+
+        $this->assertSame([], $api->searchArtists('tool'), 'The collapse law is untouched by the fence.');
+
+        $caught = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => str_contains($r['message'], 'API request failed')
+        ));
+        $this->assertCount(1, $caught, 'The funnel catch leaves exactly its one line.');
+
+        $error = (string)$caught[0]['context']['error'];
+        $this->assertSame(
+            0,
+            preg_match('/[\x00-\x1F\x7F\p{Cf}]/u', $error) ?: 0,
+            'The funnel must not launder the transport text into the sink raw.'
+        );
+        $this->assertSame(256, mb_strlen($error), 'The error field shares the 256-codepoint cap.');
     }
 
     public function testDefaultLoggerKeepsTheLoudLegQuiet(): void
