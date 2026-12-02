@@ -100,41 +100,30 @@ final class MusicBrainzSettings
      */
     public static function fromArray(array $data): self
     {
-        $rawUserAgent = is_string($data['user_agent'] ?? null) ? $data['user_agent'] : '';
-        // M-MUSICBRAINZ-13: the UA flows into curl's CURLOPT_USERAGENT and
-        // the workerman header map verbatim — CR/LF (or any C0/C1/DEL) in a
-        // header value is a request-splitting vector, and a control-char
-        // string is never a legitimate identification anyway. Reject the
-        // whole value to the safe default instead of shipping a broken
-        // header (fail-safe: the gate law below still demands `://`).
-        // MBS-19: also capped at MAX_USER_AGENT_LENGTH codepoints (over-length
-        // is refused whole, same as header-unsafe).
-        $userAgent = $rawUserAgent !== ''
-            && self::isHeaderSafe($rawUserAgent)
-            && mb_strlen($rawUserAgent, 'UTF-8') <= self::MAX_USER_AGENT_LENGTH
-            ? $rawUserAgent
-            : self::DEFAULT_USER_AGENT;
+        // M-MUSICBRAINZ-13/19/37: the whole UA law (header-safe, codepoint
+        // cap, default-refusal) lives in parseUserAgent() now — the single
+        // boundary shared by this persisted-config parse and the public
+        // MusicBrainzApi constructor, so neither entry point can ship raw
+        // caller bytes into the transport.
+        $userAgent = self::parseUserAgent($data['user_agent'] ?? null);
 
         return new self(
-            // M-MUSICBRAINZ-37: every boolean parses, never casts. A
-            // (bool) cast maps ANY non-empty string — including a
-            // serialized 'false' — to true. `enabled` is fail-closed
-            // (default false); auto_enrich / fetch_album_art keep their
-            // permissive default true when the value is absent or junk,
-            // but a legacy 'false' string no longer truthifies.
+            // M-MUSICBRAINZ-37 + -039: every boolean parses, never casts.
+            // Real booleans and the int 0/1 shapes pass verbatim; legacy
+            // strings 'true'/'false'/'1'/'0' coerce to the value they spell
+            // (with a notice); absent or unrecognized values keep their
+            // permissive default. `enabled` stays fail-closed (default
+            // false), so junk can never switch the plugin on.
             enabled: self::parseStrictBool($data['enabled'] ?? null, false),
             userAgent: $userAgent,
             // M-MUSICBRAINZ-39: bounded on BOTH sides at this single parse
-            // boundary. The floor (upward clamp) shipped long ago; the
-            // ceiling is new — an admin typo can no longer park enrichment
-            // forever, because the value feeding pacing, dispatch spacing
-            // and the drain timer can never exceed MAX_RATE_LIMIT_DELAY_MS.
-            rateLimitDelay: is_int($data['rate_limit_delay'] ?? null) && $data['rate_limit_delay'] > 0
-                ? min(
-                    self::MAX_RATE_LIMIT_DELAY_MS,
-                    max(self::MIN_RATE_LIMIT_DELAY_MS, $data['rate_limit_delay'])
-                )
-                : 1100,
+            // boundary through the shared helper. The floor (upward clamp)
+            // shipped long ago; the ceiling is new — an admin typo can no
+            // longer park enrichment forever, because the value feeding
+            // pacing, dispatch spacing and the drain timer can never exceed
+            // MAX_RATE_LIMIT_DELAY_MS. The config boundary substitutes the
+            // documented 1100 default for unusable shapes.
+            rateLimitDelay: self::parseRateLimitDelay($data['rate_limit_delay'] ?? null, 1100),
             autoEnrich: self::parseStrictBool($data['auto_enrich'] ?? null, true),
             fetchAlbumArt: self::parseStrictBool($data['fetch_album_art'] ?? null, true),
             searchDepth: is_string($data['search_depth'] ?? null)
@@ -142,6 +131,55 @@ final class MusicBrainzSettings
                 ? $data['search_depth']
                 : 'normal',
         );
+    }
+
+    /**
+     * Parse ANY raw value into a transport-legal User-Agent
+     * (M-MUSICBRAINZ-13/-19/-037) — the boundary law itself.
+     *
+     * The persisted-config parse (fromArray) and the public MusicBrainzApi
+     * constructor share this one implementation: a direct constructor call
+     * can no longer smuggle CR/LF (or any C0/C1/DEL) bytes into curl's
+     * CURLOPT_USERAGENT and the workerman header map, where they are a
+     * request-splitting vector, nor an unbounded string into an oversized
+     * header. Unusable shapes — non-string, empty, header-unsafe, or over
+     * MAX_USER_AGENT_LENGTH codepoints — are refused WHOLE to the canonical
+     * default; usable values pass verbatim. The `://` operator gate stays in
+     * isConfigured() exactly as the README states it.
+     */
+    public static function parseUserAgent(mixed $raw): string
+    {
+        if (!is_string($raw) || $raw === '') {
+            return self::DEFAULT_USER_AGENT;
+        }
+
+        if (!self::isHeaderSafe($raw) || mb_strlen($raw, 'UTF-8') > self::MAX_USER_AGENT_LENGTH) {
+            return self::DEFAULT_USER_AGENT;
+        }
+
+        return $raw;
+    }
+
+    /**
+     * Parse ANY raw value into a pacing delay in ms, bounded on both sides
+     * by the ToS floor and the self-harm ceiling (M-MUSICBRAINZ-10/-39/-037).
+     *
+     * Unusable shapes (non-int, zero, negative) do not invent their own
+     * fate: $whenUnusable is the CALLER's boundary decision. The config
+     * boundary (fromArray) substitutes the documented 1100 default — an
+     * admin can never persist a pacing-disable. The public constructor
+     * boundary substitutes 0, the caller's explicit pacing-disable seam
+     * (the omdb PG-198 "negative = explicit disable" idiom): a programmatic
+     * caller may lawfully burst against its own transport, the wire cannot
+     * express that choice.
+     */
+    public static function parseRateLimitDelay(mixed $raw, int $whenUnusable): int
+    {
+        if (is_int($raw) && $raw > 0) {
+            return min(self::MAX_RATE_LIMIT_DELAY_MS, max(self::MIN_RATE_LIMIT_DELAY_MS, $raw));
+        }
+
+        return $whenUnusable;
     }
 
     /**
@@ -157,10 +195,17 @@ final class MusicBrainzSettings
     }
 
     /**
-     * Strict boolean parse for wire-shaped config (M-MUSICBRAINZ-37): real
-     * booleans pass, the int 0/1 shapes hosts may carry pass, and anything
-     * else — notably any string, which a (bool) cast truthifies even when
-     * it spells 'false' — falls to the default instead of guessing.
+     * Strict boolean parse for wire-shaped config (M-MUSICBRAINZ-37/-039).
+     *
+     * Real booleans and the int 0/1 shapes hosts may carry pass through
+     * unchanged. The legacy persisted strings 'true'/'false'/'1'/'0' coerce
+     * to the value they SPELL — silently absorbing them into the permissive
+     * default was the bug: stores that serialized booleans to strings
+     * re-enabled auto_enrich / fetch_album_art (default TRUE) from a stored
+     * 'false', and refused a stored 'true' on the plugin gate. Each coercion
+     * logs an E_USER_NOTICE so the legacy shape is observable instead of
+     * inferred. Anything else — including case-misspellings — falls to the
+     * default, exactly like absent junk; a (bool) cast happens nowhere.
      */
     private static function parseStrictBool(mixed $value, bool $default): bool
     {
@@ -176,7 +221,37 @@ final class MusicBrainzSettings
             return true;
         }
 
+        if ($value === 'false' || $value === '0') {
+            self::noticeLegacyBoolean($value, false);
+
+            return false;
+        }
+
+        if ($value === 'true' || $value === '1') {
+            self::noticeLegacyBoolean($value, true);
+
+            return true;
+        }
+
         return $default;
+    }
+
+    /**
+     * The loud half of the legacy-string coercion (M-MUSICBRAINZ-039): the
+     * coerce-table hit names itself and its verdict into the error log as an
+     * E_USER_NOTICE, so operators can find every store still holding string
+     * booleans — and tests can pin that the coercion never happens silently.
+     */
+    private static function noticeLegacyBoolean(string $spelled, bool $coerced): void
+    {
+        trigger_error(
+            sprintf(
+                'MusicBrainzSettings: legacy boolean string "%s" coerced to %s; store a real boolean.',
+                $spelled,
+                $coerced ? 'true' : 'false'
+            ),
+            E_USER_NOTICE
+        );
     }
 
     /**

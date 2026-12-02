@@ -205,6 +205,21 @@ final class MusicBrainzApi
      */
     private static ?\Swoole\Coroutine\Channel $limiterChannel = null;
 
+    /**
+     * @param string $userAgent Public boundary (M-MUSICBRAINZ-037): raw values
+     *                          run the settings law (header-safe, codepoint
+     *                          cap, refuse-whole-to-default) through
+     *                          MusicBrainzSettings::parseUserAgent — a direct
+     *                          call can no longer ship Cc bytes into the
+     *                          transport headers any more than persisted
+     *                          config could.
+     * @param int    $rateLimitDelay Positive values are bounded by the same
+     *                          [MIN_RATE_LIMIT_DELAY_MS, MAX_RATE_LIMIT_DELAY_MS]
+     *                          settings law; 0 or negative is the caller's
+     *                          explicit pacing-disable seam (never an
+     *                          admin-reachable value — fromArray maps junk
+     *                          and zero to the documented 1100 default).
+     */
     public function __construct(
         ?HttpClientInterface $httpClient = null,
         string $userAgent = MusicBrainzSettings::DEFAULT_USER_AGENT,
@@ -213,8 +228,8 @@ final class MusicBrainzApi
         ?callable $sleeper = null
     ) {
         $this->httpClient = $httpClient ?? new HttpClient();
-        $this->userAgent = $userAgent;
-        $this->rateLimitDelay = $rateLimitDelay;
+        $this->userAgent = MusicBrainzSettings::parseUserAgent($userAgent);
+        $this->rateLimitDelay = MusicBrainzSettings::parseRateLimitDelay($rateLimitDelay, 0);
         $this->logger = $logger ?? new NullLogger();
         // Seam used only by tests that must observe a backoff park without
         // burning wall-clock seconds; production always sleeps for real.

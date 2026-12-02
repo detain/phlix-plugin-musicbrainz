@@ -216,26 +216,84 @@ final class MusicBrainzSettingsTest extends TestCase
         }
     }
 
+    /**
+     * Run a parse while capturing every E_USER_NOTICE it triggers.
+     * Two-sided conviction for the M-MUSICBRAINZ-039 coerce table: the
+     * value must arrive AND the notice must fire — and on legs that must
+     * stay silent (real bools, int 0/1, absent, junk) the list must be
+     * empty. PHPUnit has no handler-side assertion for notices, so the
+     * test installs its own and restores unconditionally.
+     *
+     * @param callable():mixed $parse
+     *
+     * @return array{value: mixed, notices: list<string>}
+     */
+    private function withNoticeCapture(callable $parse): array
+    {
+        $notices = [];
+
+        set_error_handler(
+            static function (int $severity, string $message) use (&$notices): bool {
+                if ($severity === E_USER_NOTICE) {
+                    $notices[] = $message;
+
+                    return true;
+                }
+
+                return false;
+            }
+        );
+
+        try {
+            $value = $parse();
+        } finally {
+            restore_error_handler();
+        }
+
+        return ['value' => $value, 'notices' => $notices];
+    }
+
     public function testEnabledIsParsedStrictlyAndNeverCast(): void
     {
-        // M-MUSICBRAINZ-37: a loose (bool) cast maps any non-empty string — including
-        // a serialized 'false' — to true, which switches the plugin ON from
-        // junk input. Parse, do not cast: real booleans and the int 0/1
-        // shapes pass through, anything unrecognized means off.
+        // M-MUSICBRAINZ-37 + -039: a loose (bool) cast maps any non-empty
+        // string — including a serialized 'false' — to true, which switches
+        // the plugin ON from junk input. Parse, do not cast: real booleans
+        // and the int 0/1 shapes pass verbatim, the legacy strings
+        // 'true'/'false'/'1'/'0' coerce to the value they SPELL (with a
+        // notice), and any other shape means the fail-closed default.
         $this->assertTrue(MusicBrainzSettings::fromArray(['enabled' => true])->enabled);
         $this->assertFalse(MusicBrainzSettings::fromArray(['enabled' => false])->enabled);
         $this->assertTrue(MusicBrainzSettings::fromArray(['enabled' => 1])->enabled, 'Host may carry int 0/1.');
         $this->assertFalse(MusicBrainzSettings::fromArray(['enabled' => 0])->enabled);
-        $this->assertFalse(
-            MusicBrainzSettings::fromArray(['enabled' => 'false'])->enabled,
-            'A serialized-form "false" string must never switch the plugin on.'
+
+        $off = $this->withNoticeCapture(
+            static fn(): bool => MusicBrainzSettings::fromArray(['enabled' => 'false'])->enabled
         );
-        $this->assertFalse(MusicBrainzSettings::fromArray(['enabled' => 'true'])->enabled);
-        $this->assertFalse(MusicBrainzSettings::fromArray(['enabled' => '1'])->enabled);
+        $this->assertFalse($off['value'], 'A serialized-form "false" string parses false and says so.');
+        $this->assertCount(1, $off['notices'], 'The coercion must be logged, never silent.');
+
+        $this->assertTrue(
+            $this->withNoticeCapture(static fn(): bool => MusicBrainzSettings::fromArray(['enabled' => 'true'])->enabled)['value'],
+            'A legacy "true" string parses the value it spells (M-MUSICBRAINZ-039), not the default.'
+        );
+        $this->assertTrue(
+            $this->withNoticeCapture(static fn(): bool => MusicBrainzSettings::fromArray(['enabled' => '1'])->enabled)['value'],
+            'The string "1" spells true as surely as the int 1.'
+        );
+        $this->assertFalse(
+            $this->withNoticeCapture(static fn(): bool => MusicBrainzSettings::fromArray(['enabled' => '0'])->enabled)['value']
+        );
+
         $this->assertFalse(MusicBrainzSettings::fromArray(['enabled' => 2])->enabled);
         $this->assertFalse(MusicBrainzSettings::fromArray(['enabled' => 1.0])->enabled);
         $this->assertFalse(MusicBrainzSettings::fromArray(['enabled' => null])->enabled);
         $this->assertFalse(MusicBrainzSettings::fromArray([])->enabled, 'Missing stays default-off.');
+
+        $junk = $this->withNoticeCapture(
+            static fn(): bool => MusicBrainzSettings::fromArray(['enabled' => 'TRUE'])->enabled
+        );
+        $this->assertFalse($junk['value'], 'A table miss (case-exact law) is junk: default, never cast-truthified.');
+        $this->assertSame([], $junk['notices'], 'Junk announces nothing; only real coercions notify.');
     }
 
     public function testSubBooleansAreParsedStrictlyWithDefaults(): void
@@ -245,11 +303,92 @@ final class MusicBrainzSettingsTest extends TestCase
             $this->assertFalse(MusicBrainzSettings::fromArray([$key => false])->$prop);
             $this->assertFalse(MusicBrainzSettings::fromArray([$key => 0])->$prop);
             $this->assertTrue(MusicBrainzSettings::fromArray([$key => 1])->$prop);
-            $this->assertTrue(
-                MusicBrainzSettings::fromArray([$key => 'false'])->$prop,
-                'Legacy "false" string is junk: falls to default, never cast-truthified by accident of shape.'
-            );
             $this->assertTrue(MusicBrainzSettings::fromArray([$key => null])->$prop);
+
+            // M-MUSICBRAINZ-039, THE bug this leg pins shut: a stored
+            // 'false' used to fall to the permissive TRUE default,
+            // silently re-enabling the flag from its own disabled value.
+            // The spelled value now wins — loudly.
+            $off = $this->withNoticeCapture(
+                static fn(): bool => MusicBrainzSettings::fromArray([$key => 'false'])->$prop
+            );
+            $this->assertFalse($off['value'], 'Legacy "false" string parses FALSE, never the permissive default.');
+            $this->assertCount(1, $off['notices']);
+
+            $offZero = $this->withNoticeCapture(
+                static fn(): bool => MusicBrainzSettings::fromArray([$key => '0'])->$prop
+            );
+            $this->assertFalse($offZero['value'], 'Legacy "0" string parses FALSE.');
+            $this->assertCount(1, $offZero['notices']);
+
+            $on = $this->withNoticeCapture(
+                static fn(): bool => MusicBrainzSettings::fromArray([$key => 'true'])->$prop
+            );
+            $this->assertTrue($on['value'], 'Legacy "true" string parses TRUE, the value it spells.');
+            $this->assertCount(1, $on['notices']);
+
+            $onOne = $this->withNoticeCapture(
+                static fn(): bool => MusicBrainzSettings::fromArray([$key => '1'])->$prop
+            );
+            $this->assertTrue($onOne['value']);
+            $this->assertCount(1, $onOne['notices']);
+
+            // The permissive default survives — for the values it was
+            // designed for: absent and genuinely unrecognized junk.
+            $junk = $this->withNoticeCapture(
+                static fn(): bool => MusicBrainzSettings::fromArray([$key => 'yes-please'])->$prop
+            );
+            $this->assertTrue($junk['value'], 'Unrecognized junk keeps the permissive default.');
+            $this->assertSame([], $junk['notices'], 'A coercion that never happened must never log.');
         }
+    }
+
+    public function testParseUserAgentCarriesTheWholeConfigLaw(): void
+    {
+        // M-MUSICBRAINZ-037: the law moved from an inline fromArray ternary
+        // into a named shared boundary. Behavior is identical in both
+        // directions: usable verbatim, every unusable shape refused whole to
+        // the canonical default (constructor leg pinned in MusicBrainzApiTest).
+        $safe = 'TestAgent/1.0 (https://example.com/contact)';
+
+        $this->assertSame($safe, MusicBrainzSettings::parseUserAgent($safe));
+        $this->assertSame(
+            str_repeat('a', MusicBrainzSettings::MAX_USER_AGENT_LENGTH),
+            MusicBrainzSettings::parseUserAgent(str_repeat('a', MusicBrainzSettings::MAX_USER_AGENT_LENGTH)),
+            'Exactly at the cap stays usable.'
+        );
+        $this->assertSame(
+            MusicBrainzSettings::DEFAULT_USER_AGENT,
+            MusicBrainzSettings::parseUserAgent(str_repeat('a', MusicBrainzSettings::MAX_USER_AGENT_LENGTH + 1))
+        );
+        $this->assertSame(
+            MusicBrainzSettings::DEFAULT_USER_AGENT,
+            MusicBrainzSettings::parseUserAgent("evil\r\nInjected-Header: 1"),
+            'CR/LF never survives the boundary.'
+        );
+        $this->assertSame(MusicBrainzSettings::DEFAULT_USER_AGENT, MusicBrainzSettings::parseUserAgent(''));
+        $this->assertSame(MusicBrainzSettings::DEFAULT_USER_AGENT, MusicBrainzSettings::parseUserAgent(null));
+        $this->assertSame(MusicBrainzSettings::DEFAULT_USER_AGENT, MusicBrainzSettings::parseUserAgent(42));
+    }
+
+    public function testParseRateLimitDelayBoundsPositiveAndLetsTheCallerRuleUnusable(): void
+    {
+        $this->assertSame(2500, MusicBrainzSettings::parseRateLimitDelay(2500, 1100));
+        $this->assertSame(1000, MusicBrainzSettings::parseRateLimitDelay(10, 1100));
+        $this->assertSame(1000, MusicBrainzSettings::parseRateLimitDelay(999, 1100));
+        $this->assertSame(60000, MusicBrainzSettings::parseRateLimitDelay(60001, 1100));
+        $this->assertSame(60000, MusicBrainzSettings::parseRateLimitDelay(999999999, 1100));
+
+        // Unusable shapes do NOT invent their own fate: $whenUnusable is the
+        // calling boundary's decision — 1100 for persisted config (an admin
+        // can never express pacing-disable), 0 for the API seam (tested in
+        // MusicBrainzApiTest). Note the string '1500' is unusable too: the
+        // wire law is int-typed, and coercion is not this parser's job.
+        $this->assertSame(1100, MusicBrainzSettings::parseRateLimitDelay('1500', 1100));
+        $this->assertSame(1100, MusicBrainzSettings::parseRateLimitDelay(0, 1100));
+        $this->assertSame(1100, MusicBrainzSettings::parseRateLimitDelay(-7, 1100));
+        $this->assertSame(1100, MusicBrainzSettings::parseRateLimitDelay(null, 1100));
+        $this->assertSame(0, MusicBrainzSettings::parseRateLimitDelay(0, 0));
+        $this->assertSame(0, MusicBrainzSettings::parseRateLimitDelay(-7, 0));
     }
 }

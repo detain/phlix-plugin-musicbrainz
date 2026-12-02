@@ -13,6 +13,7 @@ namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
+use Phlix\Plugin\MusicBrainz\MusicBrainzSettings;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
 
@@ -316,6 +317,143 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertContains('https://coverartarchive.org/release/' . $releaseMbid . '/front-250.jpg', $client->urls());
 
         $this->assertSame([], $client->violations, implode('; ', $client->violations));
+    }
+
+    /**
+     * M-MUSICBRAINZ-037 (public-boundary half): until this step only
+     * fromArray() parsed; the constructor assigned raw, so a direct call
+     * like `new MusicBrainzApi($fake, "not\theader-safe", 5)` shipped the
+     * Cc string straight into the transport header map. The settings law
+     * (refuse-whole-to-default) must bind at construction itself. The
+     * record-then-assert shape is the phlix-musicbrainz-004 law: the
+     * exchange SUCCEEDS while the violation is caught from the recording.
+     */
+    public function testConstructorRefusesHeaderUnsafeUserAgentToTheSettingsDefault(): void
+    {
+        $client = new UserAgentRecordingClient();
+        $client->expectUserAgent = MusicBrainzSettings::DEFAULT_USER_AGENT;
+
+        $api = new MusicBrainzApi(
+            $client,
+            "not\theader-safe",
+            5,
+            null,
+            static function (int $ms): void {
+                unset($ms);
+            }
+        );
+
+        $artist = $api->getArtist('54736453-1283-7eb6-02ab-1bae8501ee4c');
+
+        $this->assertSame('54736453-1283-7eb6-02ab-1bae8501ee4c', $artist['id'] ?? null, 'Exchange must succeed.');
+        $this->assertNotSame([], $client->calls, 'Vacuity guard: the transport was actually dialed.');
+        $this->assertSame(
+            [],
+            $client->violations,
+            'The transport saw the settings-law default, never the raw Cc string: ' . implode('; ', $client->violations)
+        );
+    }
+
+    /**
+     * M-MUSICBRAINZ-037: a sub-floor pacing value handed to the public
+     * constructor must arrive at the transport spacing the ToS law
+     * mandates, not 5 ms. The sleeper seam observes the reserved wait
+     * without burning wall-clock (MBS-1 first dispatch never waits).
+     */
+    public function testConstructorClampsSubFloorDelayUpToTheOneSecondFloor(): void
+    {
+        $waits = [];
+        $httpClient = new class implements HttpClientInterface {
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
+            }
+        };
+
+        $api = new MusicBrainzApi(
+            $httpClient,
+            'Test/1.0 (test@example.com)',
+            5,
+            null,
+            static function (int $ms) use (&$waits): void {
+                $waits[] = $ms;
+            }
+        );
+
+        $api->searchArtists('one');
+        $api->searchArtists('two');
+
+        $this->assertCount(1, $waits, 'First dispatch dispatches immediately.');
+        $this->assertEqualsWithDelta(MusicBrainzSettings::MIN_RATE_LIMIT_DELAY_MS, $waits[0], 50);
+    }
+
+    /**
+     * M-MUSICBRAINZ-037 (with -39): the ceiling binds the constructor too —
+     * a mistyped 100000 can no longer park one client's pacing for two
+     * minutes; it clamps to MAX_RATE_LIMIT_DELAY_MS. The seam records the
+     * reservation, so the sixty seconds never actually sleep.
+     */
+    public function testConstructorClampsOverCeilingDelayDownToTheSixtySecondCeiling(): void
+    {
+        $waits = [];
+        $httpClient = new class implements HttpClientInterface {
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
+            }
+        };
+
+        $api = new MusicBrainzApi(
+            $httpClient,
+            'Test/1.0 (test@example.com)',
+            100000,
+            null,
+            static function (int $ms) use (&$waits): void {
+                $waits[] = $ms;
+            }
+        );
+
+        $api->searchArtists('one');
+        $api->searchArtists('two');
+
+        $this->assertCount(1, $waits);
+        $this->assertEqualsWithDelta(MusicBrainzSettings::MAX_RATE_LIMIT_DELAY_MS, $waits[0], 50);
+    }
+
+    /**
+     * M-MUSICBRAINZ-037 law kept honest in the other direction: 0 and
+     * negative stay the caller's EXPLICIT pacing-disable (omdb PG-198
+     * idiom) — the whole estate test suite (and embedders) pace through
+     * that seam, so the constructor law must bound positive values and
+     * never manufacture a delay from an intentional zero. Admins cannot
+     * reach it: fromArray maps 0/junk to the documented 1100 (pinned in
+     * MusicBrainzSettingsTest).
+     */
+    public function testConstructorKeepsNonPositiveDelayAsTheExplicitPacingDisable(): void
+    {
+        $waits = [];
+        $httpClient = new class implements HttpClientInterface {
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
+            }
+        };
+        $sleeper = static function (int $ms) use (&$waits): void {
+            $waits[] = $ms;
+        };
+
+        $api = new MusicBrainzApi($httpClient, 'Test/1.0 (test@example.com)', 0, null, $sleeper);
+        $api->searchArtists('one');
+        $api->searchArtists('two');
+        $api->searchArtists('three');
+        $this->assertSame([], $waits, 'Delay 0 must never reserve a pacing slot.');
+
+        MusicBrainzApi::clearProcessState();
+
+        $api = new MusicBrainzApi($httpClient, 'Test/1.0 (test@example.com)', -5, null, $sleeper);
+        $api->searchArtists('one');
+        $api->searchArtists('two');
+        $this->assertSame([], $waits, 'A negative is an explicit disable too, not a wrap-around into a huge interval.');
     }
 }
 
