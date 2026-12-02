@@ -408,6 +408,13 @@ final class MusicBrainzApi
      * anyway (a transport that ignored the option) is refused by the same
      * belt before it can be decoded or memoized.
      *
+     * Loudness (phlix-musicbrainz-007): every completed error answer the
+     * server actually sent (status >= 400, the 404 miss excepted) leaves
+     * exactly one warning here — status plus the scrubbed target, nothing
+     * else — while the caller-facing collapse stays byte-identical. A
+     * permanent 400/401/403/500 no longer reads as silence: the singular-
+     * genre incident (M-MUSICBRAINZ-11) is exactly the class that hid.
+     *
      * @param array<string, string> $headers
      * @param array<string, mixed> $query
      */
@@ -504,6 +511,24 @@ final class MusicBrainzApi
             }
             self::$etagStore[$key] = ['etag' => $etag, 'body' => $response->body, 'headers' => $response->headers];
             self::$etagStoreBytes += $bytes;
+        }
+
+        // phlix-musicbrainz-007: the legs above already spoke (size
+        // refusals) or established their silence (304 revalidation, the
+        // negative-memoized 404 miss — M-MUSICBRAINZ-04's genuine-absent
+        // shape). Anything else reaching this funnel with a COMPLETED
+        // error status — 400/401/403/429/500/503 — used to collapse into
+        // total silence: the singular-genre incident (M-MUSICBRAINZ-11)
+        // answered 400 on every lookup and read as "found nothing"
+        // forever. One warning per failed exchange, status and scrubbed
+        // path only, never headers or bodies; the return value stays
+        // byte-identical, so callers keep the collapse contract.
+        $failedStatus = $response->status;
+        if ($failedStatus !== null && $failedStatus >= 400) {
+            $this->logger->warning('MusicBrainz: HTTP failure (completed error status)', [
+                'status' => $failedStatus,
+                'target' => self::logSafe($url),
+            ]);
         }
 
         return $response;
@@ -624,8 +649,10 @@ final class MusicBrainzApi
      * @return array<array-key, mixed>|null Artist details, or null when the
      *   artist does not exist OR the lookup failed (non-2xx, invalid JSON,
      *   transport error) — indistinguishable from a miss at this boundary
-     *   (M-MUSICBRAINZ-04); transport/JSON failures are logged, plain HTTP
-     *   failures are not distinguishable here.
+     *   (M-MUSICBRAINZ-04). The log tells them apart: transport failures,
+     *   completed HTTP error answers (the 404 miss excepted) and invalid
+     *   JSON each leave exactly one warning at the funnel
+     *   (phlix-musicbrainz-007).
      *
      * @since 0.4.0 the default include vocabulary is live-verified: ws/2
      * rejects `genre` (singular) with HTTP 400 "genre is not a valid inc
@@ -1188,6 +1215,12 @@ final class MusicBrainzApi
                 $query
             );
 
+            // Collapse law (M-MUSICBRAINZ-04): every non-success answer
+            // reads as [] — byte-identically before and after the funnel
+            // learned to speak (phlix-musicbrainz-007). Transport
+            // failures and completed error statuses each leave exactly
+            // one warning at requestCached; nothing is logged twice on
+            // this path.
             if (!$response->ok() || $response->body === null) {
                 return [];
             }

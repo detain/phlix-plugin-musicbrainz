@@ -1,7 +1,8 @@
 <?php
 
 /**
- * What the API layer writes to the log on failure (M-MUSICBRAINZ-38/40).
+ * What the API layer writes to the log on failure (M-MUSICBRAINZ-38/40,
+ * phlix-musicbrainz-007).
  *
  * Two halves of one operator-facing law. Loudness (38): both shipped
  * transports report a never-completed exchange (DNS/connect/timeout) as a
@@ -9,6 +10,13 @@
  * hid infrastructure outages behind the same nothing as a genuine miss,
  * while four docblocks promised transport failures ARE logged. Every
  * failed exchange now leaves exactly one warning naming its target.
+ *
+ * Loudness, widened (007): a COMPLETED error answer hid just as well — a
+ * permanent 400 (the singular-genre incident, M-MUSICBRAINZ-11) zeroed
+ * every lookup with no line at all. Now every completed status >= 400 the
+ * server actually answers leaves one funnel warning carrying its status
+ * and path while the caller-visible shapes collapse byte-identically; the
+ * negative-memoized 404 miss keeps its established silence.
  *
  * Hygiene (40): refused MBIDs, dialed image URLs and remote Location
  * headers are attacker-influenced at the boundary — the same inputs the
@@ -26,6 +34,7 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
@@ -172,22 +181,101 @@ final class MusicBrainzApiTransportLogTest extends TestCase
         );
     }
 
-    public function testCompletedHttpFailureStaysSilentAtTheApiLayer(): void
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function completedErrorStatuses(): array
     {
-        // The collapse law keeps HTTP answers silent — a 404 or a 500 is
-        // genuinely indistinguishable from a miss at this boundary (and the
-        // backoff window already reports rate-limits); only the never-
-        // completed exchange is the shape that was invisible everywhere.
-        // Green on both sides of the cure BY DESIGN: it fences the loud
-        // leg's blast radius, not its law.
+        return ['400' => [400], '401' => [401], '403' => [403], '500' => [500]];
+    }
+
+    #[DataProvider('completedErrorStatuses')]
+    public function testCompletedHttpFailureIsLoggedLoudOncePerExchange(int $status): void
+    {
+        // phlix-musicbrainz-007: the header's widened law. A server that
+        // ANSWERS an error status used to collapse into total silence —
+        // the exact shape that hid M-MUSICBRAINZ-11's live 400 forever.
+        // One warning per failed exchange, carrying status plus the
+        // scrubbed path; the never-completed leg's transport line is a
+        // different message and must not fire here.
+        $logger = $this->recordingLogger();
+        $api = $this->api(
+            static fn (int $n): HttpResponse => new HttpResponse($status, null),
+            $logger
+        );
+
+        $this->assertNull(
+            $api->getArtist(self::ARTIST_MBID),
+            'The collapse law holds: a completed failure still reads as a miss to callers.'
+        );
+
+        $failures = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => str_contains($r['message'], 'HTTP failure')
+        ));
+        $this->assertCount(1, $failures, 'A completed error answer must leave exactly one warning.');
+        $this->assertCount(1, $logger->records, 'The funnel speaks once per exchange — no stacked lines.');
+        $this->assertSame('warning', $failures[0]['level']);
+
+        $context = $failures[0]['context'];
+        $this->assertSame(
+            ['status', 'target'],
+            array_keys($context),
+            'Status and path only — never headers, bodies, or the User-Agent.'
+        );
+        $this->assertSame($status, $context['status']);
+        $this->assertStringContainsString('/artist/' . self::ARTIST_MBID, (string)$context['target']);
+        $this->assertStringNotContainsString('User-Agent', (string)$context['target']);
+        $this->assertStringNotContainsString('PhlixTest/1.0', (string)$context['target']);
+
+        $transport = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => str_contains($r['message'], 'transport failure')
+        ));
+        $this->assertCount(0, $transport, 'A completed answer is not a never-completed one.');
+    }
+
+    public function testCompletedHttpFailureKeepsTheListCollapseByteIdentical(): void
+    {
+        // Caller contract (finding acceptance): list legs keep returning
+        // [] on error statuses exactly as before the cure — the log line
+        // changes what operators see, not what callers get.
         $logger = $this->recordingLogger();
         $api = $this->api(static fn (int $n): HttpResponse => new HttpResponse(500, null), $logger);
 
-        $this->assertNull($api->getArtist(self::ARTIST_MBID));
-        $this->assertSame([], $logger->records, 'A completed 500 must not gain a transport line.');
+        $this->assertSame([], $api->searchArtists('tool'));
 
-        $api->getRecording('8418f870-bc20-9174-cb22-f131603079e8');
-        $this->assertSame([], $logger->records, 'A completed 404/500 miss stays silent (M-MUSICBRAINZ-04).');
+        $failures = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => str_contains($r['message'], 'HTTP failure')
+        ));
+        $this->assertCount(1, $failures, 'One exchange, one line — search legs are no louder.');
+    }
+
+    public function testNotFoundMissStaysSilentAtTheApiLayer(): void
+    {
+        // phlix-musicbrainz-007's deliberate exception, inherited from
+        // M-MUSICBRAINZ-04: the 404 IS the genuine-absent shape — it is
+        // negative-memoized precisely because it is expected, and warning
+        // on every miss would drown the error line this funnel exists to
+        // make readable. The memo leg must not even re-dial.
+        $logger = $this->recordingLogger();
+        $calls = 0;
+        $api = $this->api(
+            function (int $n) use (&$calls): HttpResponse {
+                $calls++;
+
+                return new HttpResponse(404, null);
+            },
+            $logger
+        );
+
+        $this->assertNull($api->getArtist(self::ARTIST_MBID));
+        $this->assertSame([], $logger->records, 'A completed 404 miss stays silent (M-MUSICBRAINZ-04).');
+
+        $this->assertNull($api->getArtist(self::ARTIST_MBID));
+        $this->assertSame(1, $calls, 'The repeat miss answers from the negative memo, undialed.');
+        $this->assertSame([], $logger->records, 'The memo leg adds no line either.');
     }
 
     public function testRefusedMbidIsScrubbedAndCappedInLogContext(): void
