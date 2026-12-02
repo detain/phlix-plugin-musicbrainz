@@ -235,6 +235,32 @@ final class MusicBrainzApiTransportLogTest extends TestCase
         $this->assertCount(0, $transport, 'A completed answer is not a never-completed one.');
     }
 
+    public function testTransportSizeAbortStaysASingleTotalRecord(): void
+    {
+        // phlix-musicbrainz-007 regression shield: the size-refusal leg's
+        // early return (the transport size abort in requestCached) is what
+        // keeps a 413-shaped exchange at ONE line now the funnel speaks for
+        // every completed status >= 400. A message-filtered count cannot see
+        // a stacked second line, so this counts ALL records: delete the
+        // early return and the funnel piles 'HTTP failure' onto the size
+        // abort's own line, reddening exactly here.
+        $logger = $this->recordingLogger();
+        $api = $this->api(
+            static fn (int $n): HttpResponse => HttpResponse::contentTooLarge(),
+            $logger
+        );
+
+        $this->assertNull($api->getArtist(self::ARTIST_MBID));
+
+        $this->assertCount(
+            1,
+            $logger->records,
+            'A size abort leaves one line total — the funnel must not stack onto it.'
+        );
+        $this->assertStringContainsString('transport size abort', $logger->records[0]['message']);
+        $this->assertSame('warning', $logger->records[0]['level']);
+    }
+
     public function testCompletedHttpFailureKeepsTheListCollapseByteIdentical(): void
     {
         // Caller contract (finding acceptance): list legs keep returning

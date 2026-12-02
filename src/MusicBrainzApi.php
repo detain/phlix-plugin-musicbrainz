@@ -649,9 +649,11 @@ final class MusicBrainzApi
      * @return array<array-key, mixed>|null Artist details, or null when the
      *   artist does not exist OR the lookup failed (non-2xx, invalid JSON,
      *   transport error) — indistinguishable from a miss at this boundary
-     *   (M-MUSICBRAINZ-04). The log tells them apart: transport failures,
-     *   completed HTTP error answers (the 404 miss excepted) and invalid
-     *   JSON each leave exactly one warning at the funnel
+     *   (M-MUSICBRAINZ-04). The log tells them apart, each failed exchange
+     *   leaving exactly one warning: transport failures and completed HTTP
+     *   error answers (the 404 miss excepted) at the funnel; invalid JSON
+     *   at the decode site in get(), where an ok 2xx body that will not
+     *   parse speaks once after the funnel has already returned quietly
      *   (phlix-musicbrainz-007).
      *
      * @since 0.4.0 the default include vocabulary is live-verified: ws/2
