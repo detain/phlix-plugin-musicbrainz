@@ -156,14 +156,17 @@ final class MetadataEnricher
      * Lucene query. Raw interpolation would let a crafted file tag rewrite
      * the query (field terms, boolean operators, sub-queries), so free-text
      * values are emitted only as escaped quoted phrases. An ISRC is the one
-     * value safe as a bare field term — but only once it validates against
-     * the fixed 12-character ISRC grammar; anything else degrades to the
-     * title/artist phrase rather than reaching the query raw.
+     * value safe as a bare field term — but only once it normalizes to the
+     * fixed compact ISRC grammar (see {@see self::normalizeIsrc()}); the
+     * normalized value is what reaches the query, and anything that does not
+     * normalize degrades to the title/artist phrase rather than reaching the
+     * query raw.
      */
     private function buildQuery(string $title, ?string $artist, ?string $album, ?string $isrc): string
     {
-        if (self::isValidIsrc($isrc)) {
-            return 'isrc:' . $isrc;
+        $compact = self::normalizeIsrc($isrc);
+        if ($compact !== null) {
+            return 'isrc:' . $compact;
         }
 
         $parts = [self::lucenePhrase($title)];
@@ -176,31 +179,40 @@ final class MetadataEnricher
 
     /**
      * Compact ISO 3901 ISRC grammar: CC (2 letters) + XXX (3 alnum
-     * registrant) + YY (2-digit year) + NNNNN (5-digit designation),
-     * anchored \A…\z so no trailing newline can slip past `$`.
-     */
-    private const ISRC_PATTERN = '/\A[A-Z]{2}[A-Z0-9]{3}[0-9]{2}[0-9]{5}\z/';
-
-    /**
-     * True only for a syntactically valid 12-character ISRC in its compact
-     * (unhyphenated) ISO 3901 form CC-XXX-YY-NNNNN:
+     * registrant) + YY (2-digit year) + NNNNN (5-digit designation), e.g.
+     * USRC17607839 (US / RC1 / 76 / 07839).
      *
-     *   - CC     2 uppercase letters  — country code (ISO 3166-1 alpha-2 / prefix)
-     *   - XXX    3 uppercase alnum    — registrant (first-owner) code
-     *   - YY     2 digits             — year of reference
-     *   - NNNNN  5 digits             — designation code
-     *
-     * e.g. USRC17607839 (US / RC1 / 76 / 07839). The pattern is anchored
-     * with \A…\z — not ^…$ — because PCRE's `$` also matches before a
+     * Anchored \A…\z — not ^…$ — because PCRE's `$` also matches before a
      * trailing "\n", which would otherwise let "USRC17607839\n" through and
      * carry the newline into the query. The charset is uppercase letters and
      * digits only, so a matching value is inert inside a Lucene field term
      * and can be passed through without quoting.
      */
-    private static function isValidIsrc(?string $isrc): bool
+    private const ISRC_PATTERN = '/\A[A-Z]{2}[A-Z0-9]{3}[0-9]{2}[0-9]{5}\z/';
+
+    /**
+     * Parse a raw ISRC into the compact form {@see self::ISRC_PATTERN}
+     * accepts, or null when the value is not an ISRC.
+     *
+     * File tags (ID3 TSRC and friends) commonly carry the hyphenated
+     * display form or a lowercase rendering, so the value is upper-cased
+     * and its display separators — hyphens and spaces — are stripped
+     * BEFORE the grammar check, and the compact normalized value (never the
+     * raw input) is what {@see self::buildQuery()} emits. Everything else
+     * still degrades to the phrase path: wrong length, wrong segment class,
+     * or an embedded control character — a "\n" or tab survives the strip
+     * and the anchor refuses it — so the injection law binds on the value
+     * the grammar actually accepted, not on the tag as read.
+     */
+    private static function normalizeIsrc(?string $isrc): ?string
     {
-        return is_string($isrc)
-            && preg_match(self::ISRC_PATTERN, $isrc) === 1;
+        if ($isrc === null) {
+            return null;
+        }
+
+        $compact = str_replace(['-', ' '], '', strtoupper($isrc));
+
+        return preg_match(self::ISRC_PATTERN, $compact) === 1 ? $compact : null;
     }
 
     /**

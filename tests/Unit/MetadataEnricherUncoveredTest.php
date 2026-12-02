@@ -308,6 +308,50 @@ final class MetadataEnricherUncoveredTest extends TestCase
         $this->assertTrue($result->hasData());
     }
 
+    /**
+     * S-musicbrainz-16 (phlix-musicbrainz-013): the normalization must bind
+     * end-to-end through enrich(), not just at buildQuery. The mock answers
+     * ONLY the exact normalized bare term, so at the parent (the display
+     * form is refused by the gate and the search degrades to the quoted
+     * title) nothing matches — red-at-parent. After the fix
+     * 'US-RC1-23-45678' reaches the API as 'isrc:USRC12345678' and the
+     * recording comes back through the exact-match fast path.
+     */
+    public function testDisplayFormIsrcEnrichesThroughTheNormalizedFastPath(): void
+    {
+        $api = $this->createMockApi([
+            '/recording' => static function (string $url, array $query): string {
+                if (($query['query'] ?? null) === 'isrc:USRC12345678') {
+                    return json_encode([
+                        'recordings' => [
+                            [
+                                'id' => 'rec-mbid-123',
+                                'title' => 'ISRC Track',
+                                'isrcs' => ['USRC12345678'],
+                                'length' => 200000,
+                                'score' => 100,
+                                'artist-credit' => [],
+                                'releases' => [],
+                            ],
+                        ],
+                    ]);
+                }
+
+                return json_encode(['recordings' => []]);
+            },
+        ]);
+
+        $settings = new MusicBrainzSettings(searchDepth: 'fast', fetchAlbumArt: false);
+        $enricher = new MetadataEnricher($api, $settings);
+
+        $result = $enricher->enrich('Any Title', null, null, null, 'US-RC1-23-45678');
+
+        $this->assertTrue(
+            $result->hasData(),
+            'The display-form ISRC must normalize onto the exact-match fast path.'
+        );
+    }
+
     public function testEnrichWithDurationMatching(): void
     {
         $api = $this->createMockApi([

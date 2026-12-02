@@ -116,7 +116,7 @@ final class MetadataEnricherQuerySafetyTest extends TestCase
     }
 
     /**
-     * Well-formed compact ISO 3901 ISRCs (CC-XXX-YY-NNNNN): 2-letter country
+     * Well-formed compact ISO 3901 ISRCs (CCXXXYYNNNNN): 2-letter country
      * code, 3-alnum registrant code, 2-digit year, 5-digit designation.
      * USABC1234567 is US / ABC / 12 / 34567 — a valid ISRC under ISO 3901,
      * so it must be accepted, not refused.
@@ -147,27 +147,70 @@ final class MetadataEnricherQuerySafetyTest extends TestCase
     }
 
     /**
-     * Anything off the ISRC grammar must degrade to the quoted phrase —
-     * wrong length, wrong segment class, lowercase, hyphenated display form,
-     * and (the anchoring leg) a trailing newline that PCRE's `$` would
-     * otherwise have let through into the query.
+     * The shapes file tags actually carry (S-musicbrainz-16,
+     * phlix-musicbrainz-013): the hyphenated display form CC-XXX-YY-NNNNN,
+     * lowercase renderings, space-separated groups, or a mix. Each must
+     * normalize — upper-case, hyphens and spaces stripped — and reach the
+     * API as the exact bare compact term, never the raw input. The mirror
+     * arms in invalidIsrcProvider pin that normalization smuggles nothing
+     * else through.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function normalizingIsrcProvider(): array
+    {
+        return [
+            'hyphenated display form'          => ['US-RC1-76-07839', 'USRC17607839'],
+            'lowercase compact'                => ['usrc17607839', 'USRC17607839'],
+            'space-separated display form'     => ['US RC1 76 07839', 'USRC17607839'],
+            'lowercase + hyphens (ID3 TSRC)'   => ['us-rc1-76-07839', 'USRC17607839'],
+            'surrounding spaces + mixed case'  => ['  US-rc1-76-07839 ', 'USRC17607839'],
+            'GB display form'                  => ['GB-AYE-06-01498', 'GBAYE0601498'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('normalizingIsrcProvider')]
+    public function testDisplayFormIsrcIsNormalizedToTheBareTerm(string $isrc, string $compact): void
+    {
+        $queries = [];
+        $enricher = $this->enricherCapturingQueries($queries);
+
+        $enricher->enrich('Some Song', null, null, null, $isrc);
+
+        $this->assertNotEmpty($queries);
+        $this->assertSame(
+            'isrc:' . $compact,
+            $queries[0],
+            'The compact normalized value — not the raw tag — must reach the query.'
+        );
+    }
+
+    /**
+     * Anything off the ISRC grammar even AFTER normalization must degrade to
+     * the quoted phrase: wrong length, wrong segment class, control
+     * characters and tabs (which the hyphen/space strip cannot remove — the
+     * display-form rows that used to sit here moved to
+     * normalizingIsrcProvider), separator smuggles that still end up off the
+     * 12-character shape, and (the anchoring leg) a trailing newline that
+     * PCRE's `$` would otherwise have let through into the query.
      *
      * @return array<string, array{string}>
      */
     public static function invalidIsrcProvider(): array
     {
         return [
-            'trailing newline'          => ["USRC17607839\n"],
-            'leading newline'           => ["\nUSRC17607839"],
-            'too short (11)'            => ['USRC1760783'],
-            'too long (13)'             => ['USRC176078390'],
-            'digit in country code'     => ['U1RC17607839'],
-            'letter in year'            => ['USRC1A607839'],
-            'letter in designation'     => ['USRC1760783X'],
-            'lowercase'                 => ['usrc17607839'],
-            'hyphenated display form'   => ['US-RC1-76-07839'],
-            'space-separated'           => ['US RC1 76 07839'],
-            'empty'                     => [''],
+            'trailing newline'               => ["USRC17607839\n"],
+            'leading newline'                => ["\nUSRC17607839"],
+            'hyphenated + trailing newline'  => ["US-RC1-76-07839\n"],
+            'tab-separated'                  => ["US\tRC1\t76\t07839"],
+            'too short (11)'                 => ['USRC1760783'],
+            'too long (13)'                  => ['USRC176078390'],
+            'hyphens hiding too short (11)'  => ['US-RC1-76-0783'],
+            'digit in country code'          => ['U1RC17607839'],
+            'letter in year'                 => ['USRC1A607839'],
+            'letter in designation'          => ['USRC1760783X'],
+            'space strip leaves extra chars' => ['usrc OR 17607839'],
+            'empty'                          => [''],
         ];
     }
 
