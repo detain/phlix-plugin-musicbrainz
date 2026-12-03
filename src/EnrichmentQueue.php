@@ -58,8 +58,24 @@ final class EnrichmentQueue
      */
     public const DEFAULT_IN_FLIGHT_WINDOW = 2;
 
-    /** @var list<string> FIFO of pending media-item IDs. */
+    /**
+     * @var array<int, string> FIFO of pending media-item IDs, consumed from
+     *      {@see self::$head} forward. A dispatch unsets its own entry instead
+     *      of shifting the list (phlix-musicbrainz-045): surviving keys stay
+     *      contiguous from the head, so count() remains the exact pending
+     *      total and no dispatch reindexes the backlog the way array_shift()
+     *      rehashed up to maxSize survivors every time.
+     */
     private array $queue = [];
+
+    /**
+     * Index of the oldest surviving entry in {@see self::$queue} — the
+     * amortized dequeue head (phlix-musicbrainz-045). It advances one slot
+     * per dispatch and both it and the array storage reset when the last
+     * entry is consumed, so a fresh cycle starts at key 0 after every full
+     * drain and the keys never drift unbounded across drain cycles.
+     */
+    private int $head = 0;
 
     /** @var array<string, true> Membership set for O(1) deduplication. */
     private array $pending = [];
@@ -131,6 +147,20 @@ final class EnrichmentQueue
     }
 
     /**
+     * O(1) membership probe over PENDING ids (phlix-musicbrainz-044): reads
+     * the dedup set the queue already keeps instead of copying and scanning
+     * the whole backlog. This is the answer the queue-full warn path in
+     * {@see MusicBrainzPlugin::onMediaItemAdded()} needs per rejected event;
+     * the same check as `in_array($id, $this->pendingIds(), true)` at a
+     * fraction of the cost, and it is exactly the pending scope (a dispatched
+     * id is no longer pending even while its leg is still in flight).
+     */
+    public function contains(string $itemId): bool
+    {
+        return isset($this->pending[$itemId]);
+    }
+
+    /**
      * Pop the next item ONLY if the minimum interval since the last dispatch
      * has elapsed AND the in-flight window has a free slot; otherwise return
      * null (throttled / window-full).
@@ -142,6 +172,10 @@ final class EnrichmentQueue
      * outrun the API semaphore no matter how many timer coroutines tick
      * (phlix-musicbrainz-006). A dispatched id is stamped in-flight here; it
      * leaves the ledger only via {@see self::completeLeg()}.
+     *
+     * The pop itself is the amortized dequeue head (phlix-musicbrainz-045):
+     * the dispatched entry is unset and the head advances one slot, so a
+     * dispatch costs O(1) no matter how deep the pending backlog sits.
      *
      * @return string|null Next media-item UUID, or null when the queue is
      *                     empty, the caller is still inside the cool-down,
@@ -162,8 +196,19 @@ final class EnrichmentQueue
             return null;
         }
 
-        $itemId = array_shift($this->queue);
-        unset($this->pending[$itemId]);
+        $itemId = $this->queue[$this->head];
+        unset($this->queue[$this->head], $this->pending[$itemId]);
+
+        if ($this->queue === []) {
+            // Reassign a FRESH empty array, not merely the unset emptied it:
+            // PHP's auto-increment counter survives unset(), so the next
+            // cycle's enqueue would otherwise land at a stale high key and
+            // the head would read a slot that never exists.
+            $this->queue = [];
+            $this->head  = 0;
+        } else {
+            $this->head++;
+        }
         $this->inFlight[$itemId] = true;
         $this->lastDispatchedAt = $now;
 
@@ -239,11 +284,17 @@ final class EnrichmentQueue
      * {@see MusicBrainzPlugin::configure()} re-enqueues exactly this list
      * onto the fresh queue instead of dropping every awaited enrichment.
      *
+     * The snapshot re-builds the zero-based list from the sparse FIFO storage
+     * (the dequeue head consumes entries below it, phlix-musicbrainz-045);
+     * that deliberate O(n) copy belongs to the once-per-rebuild seam only.
+     * The per-event queue-full probe never copies the backlog — it reads
+     * {@see self::contains()} instead (phlix-musicbrainz-044).
+     *
      * @return list<string>
      */
     public function pendingIds(): array
     {
-        return $this->queue;
+        return array_values($this->queue);
     }
 
     /**

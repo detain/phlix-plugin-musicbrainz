@@ -320,11 +320,14 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         // MBS-10: the cap refusal was silent; warn once per plugin lifetime.
         // Warn only when a genuinely new id was refused by a full queue; a
         // duplicate of an already-pending id (or an empty id) drops nothing.
+        // The membership probe is the queue's O(1) contains() — the old
+        // in_array() over a pendingIds() snapshot copied and scanned the
+        // whole backlog (up to maxSize) per rejected event (phlix-musicbrainz-044).
         if (
             !$this->queueFullWarned
             && $event->mediaItemId !== ''
             && $this->queue->isFull()
-            && !in_array($event->mediaItemId, $this->queue->pendingIds(), true)
+            && !$this->queue->contains($event->mediaItemId)
         ) {
             $this->queueFullWarned = true;
             $this->logger->warning(

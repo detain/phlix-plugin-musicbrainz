@@ -16,7 +16,6 @@ use Phlix\Plugin\MusicBrainz\EnrichmentQueue;
 
 final class EnrichmentQueueTest extends TestCase
 {
-
     protected function setUp(): void
     {
         parent::setUp();
@@ -268,5 +267,266 @@ final class EnrichmentQueueTest extends TestCase
 
         $this->assertTrue($queue->completeLeg('running'));
         $this->assertSame('a', $queue->dequeueDue(), 'Freeing the carried slot must re-open dispatch.');
+    }
+
+    /**
+     * phlix-musicbrainz-044: contains() is the O(1) membership probe over
+     * PENDING ids — the same answer the old in_array() over a pendingIds()
+     * copy gave, read straight off the dedup set the queue already keeps.
+     * Differential pin: for a pending id, a just-dispatched (in-flight, no
+     * longer pending) id, and a never-seen id, contains() agrees with list
+     * membership exactly.
+     */
+    public function testContainsAgreesWithPendingListMembership(): void
+    {
+        $now   = 0.0;
+        $queue = new EnrichmentQueue(
+            1.0,
+            10000,
+            static function () use (&$now): float {
+                return $now;
+            },
+            100
+        );
+
+        $queue->enqueue('a');
+        $queue->enqueue('b');
+
+        $this->assertTrue($queue->contains('a'));
+        $this->assertTrue($queue->contains('b'));
+        $this->assertFalse($queue->contains('ghost'));
+
+        $this->assertSame('a', $queue->dequeueDue());
+
+        $this->assertFalse($queue->contains('a'), 'A dispatched id is no longer pending (window law, unchanged).');
+        $this->assertTrue($queue->contains('b'));
+        $this->assertSame($queue->contains('a'), in_array('a', $queue->pendingIds(), true));
+        $this->assertSame($queue->contains('b'), in_array('b', $queue->pendingIds(), true));
+    }
+
+    /**
+     * phlix-musicbrainz-045: the head-pointer storage must preserve the same
+     * FIFO, dedup and cap semantics the shifting shape had — across partial
+     * drains, refills into freed budget, in-flight re-enqueues, a full drain,
+     * and the post-drain cycle start. pendingIds() stays a zero-based list at
+     * every step (assertSame on arrays compares keys too).
+     */
+    public function testHeadPointerPreservesFifoDedupAndCapSemantics(): void
+    {
+        $now   = 0.0;
+        $queue = new EnrichmentQueue(
+            1.0,
+            3,
+            static function () use (&$now): float {
+                return $now;
+            },
+            100
+        );
+
+        $this->assertTrue($queue->enqueue('a'));
+        $this->assertTrue($queue->enqueue('b'));
+        $this->assertTrue($queue->enqueue('c'));
+        $this->assertFalse($queue->enqueue('d'), 'Cap counts surviving pending entries, not history.');
+
+        // Partial drain: the head advances, the rest stays ordered.
+        $this->assertSame('a', $queue->dequeueDue());
+        $this->assertSame(['b', 'c'], $queue->pendingIds());
+        $this->assertSame(2, $queue->size());
+        $this->assertTrue(array_is_list($queue->pendingIds()), 'Snapshot must re-base over the sparse storage.');
+
+        // Refill into the budget a dispatch freed.
+        $this->assertTrue($queue->enqueue('d'));
+        $this->assertSame(['b', 'c', 'd'], $queue->pendingIds());
+
+        // Dedup law holds over the sparse storage: 'b' is still pending even
+        // though its key sits behind the advanced head; cap is reached again.
+        $this->assertFalse($queue->enqueue('b'), 'Pending duplicate must be refused mid-drain.');
+        $this->assertFalse($queue->enqueue('e'));
+
+        $now = 1.0;
+        $this->assertSame('b', $queue->dequeueDue());
+        $this->assertSame(['c', 'd'], $queue->pendingIds());
+
+        // In-flight ids are not deduped (existing law): 'b' just dispatched,
+        // so a fresh enqueue of it is admitted at the tail.
+        $this->assertTrue($queue->enqueue('b'));
+        $this->assertSame(['c', 'd', 'b'], $queue->pendingIds());
+
+        $now = 2.0;
+        $this->assertSame('c', $queue->dequeueDue());
+        $now = 3.0;
+        $this->assertSame('d', $queue->dequeueDue());
+        $now = 4.0;
+        $this->assertSame('b', $queue->dequeueDue());
+
+        // Fully drained: head and storage reset, so a fresh cycle starts at
+        // key 0 and the next dequeue reads the new front, not a stale index.
+        $this->assertSame([], $queue->pendingIds());
+        $this->assertTrue($queue->isEmpty());
+        $this->assertTrue($queue->enqueue('fresh'));
+        $this->assertSame(['fresh'], $queue->pendingIds());
+        $this->assertSame(1, $queue->size());
+        $now = 5.0;
+        $this->assertSame('fresh', $queue->dequeueDue());
+        $this->assertSame([], $queue->pendingIds());
+    }
+
+    /**
+     * Acceptance grep-pin (phlix-musicbrainz-044): the reject path in
+     * onMediaItemAdded() must probe membership through contains() and must
+     * not call the whole-backlog snapshot at all. Token-scanned, so the
+     * comment prose that NAMES the old shape cannot convict the pin.
+     */
+    public function testRejectPathProbesMembershipWithoutCopyingTheBacklog(): void
+    {
+        $source      = $this->readSource('src/MusicBrainzPlugin.php');
+        $identifiers = $this->codeIdentifiers($this->methodBodyCode($source, 'onMediaItemAdded'));
+
+        $this->assertArrayNotHasKey(
+            'pendingIds',
+            $identifiers,
+            'The reject path must never copy the pending backlog (phlix-musicbrainz-044).'
+        );
+        $this->assertArrayHasKey(
+            'contains',
+            $identifiers,
+            'The reject path must probe membership through the O(1) contains().'
+        );
+    }
+
+    /**
+     * Internal re-pin (phlix-musicbrainz-045): the queue source must never
+     * call the list-shifting shape again — its only surviving trace in the
+     * file is comment prose, which the token scan ignores by construction.
+     */
+    public function testQueueSourceNeverCallsTheShiftingShapeAgain(): void
+    {
+        $source      = $this->readSource('src/EnrichmentQueue.php');
+        $identifiers = $this->codeIdentifiers($source);
+
+        $this->assertArrayNotHasKey(
+            'array_shift',
+            $identifiers,
+            'Dispatch must use the amortized dequeue head, never the shifting shape (phlix-musicbrainz-045).'
+        );
+    }
+
+    /**
+     * Read a repo source file for the token pins, failing loudly when it is
+     * unreadable — an absent file must redden the pin, never void it.
+     */
+    private function readSource(string $relativePath): string
+    {
+        $path   = __DIR__ . '/../../' . $relativePath;
+        $source = file_get_contents($path);
+        $this->assertIsString($source, "Source pin requires a readable file at {$path}.");
+
+        return $source;
+    }
+
+    /**
+     * The code-only text of one method's body, located by walking
+     * token_get_all() so braces inside comments or strings cannot shift the
+     * slice; comments are dropped and string literals blanked, so the
+     * extracted body carries code references only. Fails loudly when the
+     * method is absent — a renamed call site must redden the pin, never make
+     * the reject-path law silently vacuous.
+     */
+    private function methodBodyCode(string $source, string $methodName): string
+    {
+        $tokens = token_get_all($source);
+        $total  = count($tokens);
+
+        for ($i = 0; $i < $total; $i++) {
+            if (!is_array($tokens[$i]) || $tokens[$i][0] !== T_FUNCTION) {
+                continue;
+            }
+
+            $nameIndex = null;
+            for ($j = $i + 1; $j < $total; $j++) {
+                if (is_array($tokens[$j]) && $tokens[$j][0] === T_WHITESPACE) {
+                    continue;
+                }
+
+                if (is_array($tokens[$j]) && $tokens[$j][0] === T_STRING) {
+                    $nameIndex = $j;
+                }
+
+                break;
+            }
+
+            if ($nameIndex === null || $tokens[$nameIndex][1] !== $methodName) {
+                continue;
+            }
+
+            $body    = '';
+            $depth   = 0;
+            $started = false;
+
+            for ($k = $nameIndex + 1; $k < $total; $k++) {
+                $token = $tokens[$k];
+
+                if (is_array($token)) {
+                    if ($token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT) {
+                        continue;
+                    }
+
+                    $text = $token[0] === T_CONSTANT_ENCAPSED_STRING ? '""' : $token[1];
+                } else {
+                    $text = $token;
+                }
+
+                if ($text === '{') {
+                    $depth++;
+                    $started = true;
+                } elseif ($text === '}') {
+                    $depth--;
+
+                    if ($started && $depth === 0) {
+                        // The slice is re-tokenized by codeIdentifiers(),
+                        // which only sees code tokens when the text opens
+                        // with a PHP tag — without it the whole body would
+                        // scan as T_INLINE_HTML and the pins would be
+                        // silently vacuous.
+                        return "<?php\n" . $body;
+                    }
+                }
+
+                if ($started) {
+                    $body .= $text;
+                }
+            }
+
+            $this->fail("Method {$methodName} body was not closed in the pinned source.");
+        }
+
+        $this->fail("Source pin requires method {$methodName}; it is absent from the pinned file.");
+    }
+
+    /**
+     * Every T_STRING identifier appearing in the given (already comment-free)
+     * code text — identifiers only, so neither comments nor string contents
+     * can forge or fake a conviction.
+     *
+     * @return array<string, true>
+     */
+    private function codeIdentifiers(string $code): array
+    {
+        $names = [];
+
+        foreach (token_get_all($code) as $token) {
+            if (is_array($token) && $token[0] === T_STRING) {
+                $names[$token[1]] = true;
+            }
+        }
+
+        if ($names === []) {
+            $this->fail(
+                'An identifier scan found zero code tokens — the scanned text was not PHP code, '
+                . 'so the pin would pass vacuously. Refusing.'
+            );
+        }
+
+        return $names;
     }
 }
