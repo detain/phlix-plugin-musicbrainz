@@ -44,7 +44,13 @@ use Psr\Log\NullLogger;
  * 1-req/s budget and stall the worker's event loop. So the handler ONLY
  * enqueues the item ({@see EnrichmentQueue}); a background drain
  * ({@see self::drainOne()}, driven by a `Workerman\Timer` in production)
- * releases at most one item per interval.
+ * releases at most one item per interval. The release is additionally gated
+ * on the in-flight window (phlix-musicbrainz-006): on the host each timer
+ * callback runs in a fresh coroutine, so spacing alone let 5-6+ legs
+ * overlap — each pinning its loaded row while contending the API semaphore.
+ * A dispatched id holds its window slot until the leg completes (success OR
+ * failure), and {@see EnrichmentQueue::DEFAULT_IN_FLIGHT_WINDOW} equals the
+ * semaphore size.
  *
  * ## onEnable is cheap ("wire", not "connect")
  *
@@ -123,9 +129,18 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         // rebuild, then re-enqueue in FIFO order; the fresh queue's own
         // dedup and size cap apply to the carry-over.
         $backlog = $this->queue->pendingIds();
+        // phlix-musicbrainz-006: legs dispatched BEFORE the rebuild still
+        // own window slots. Carry the in-flight ledger too — otherwise the
+        // completion (which lands on the new instance) releases an id the
+        // new queue never tracked, the slot leaks on the old one, and the
+        // window silently deadlocks as carry-over ghosts fill it.
+        $inFlight = $this->queue->inFlightIds();
         $this->queue = $this->buildQueue();
         foreach ($backlog as $itemId) {
             $this->queue->enqueue($itemId);
+        }
+        foreach ($inFlight as $itemId) {
+            $this->queue->adoptInFlight($itemId);
         }
 
         // Rebuild API client + throttle from new settings.
@@ -296,6 +311,13 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
                 // untrusted log value.
                 'error' => Log::logSafe($throwable->getMessage()),
             ]);
+        } finally {
+            // phlix-musicbrainz-006: the dispatch stamped the id in-flight;
+            // the slot is freed only now — on success AND failure alike — so
+            // overlapping timer coroutines can never pile up unfinished legs
+            // past the window. A queue rebuilt mid-leg by configure() carries
+            // the ledger forward, so the release lands on the right instance.
+            $this->queue->completeLeg($itemId);
         }
 
         return true;
@@ -473,6 +495,15 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     public function queueSize(): int
     {
         return $this->queue->size();
+    }
+
+    /**
+     * Number of enrichment legs currently dispatched-but-not-completed
+     * (test/observability seam; phlix-musicbrainz-006 window accounting).
+     */
+    public function inFlightCount(): int
+    {
+        return $this->queue->inFlightCount();
     }
 
     /**

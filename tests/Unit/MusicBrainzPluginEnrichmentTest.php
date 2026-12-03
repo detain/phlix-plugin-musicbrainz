@@ -17,6 +17,7 @@ namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
 use PHPUnit\Framework\TestCase;
 use Phlix\Media\Library\ItemRepository;
+use Phlix\Plugin\MusicBrainz\EnrichmentQueue;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
 use Phlix\Plugin\MusicBrainz\MetadataEnricher;
@@ -360,5 +361,182 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
         $plugin->onEnable($this->container(null));
 
         $this->assertSame(0, $client->calls, 'onEnable must not perform any HTTP (boot-safe wire step).');
+    }
+
+    /**
+     * Read the plugin's live queue instance (test seam).
+     */
+    private function queueOf(MusicBrainzPlugin $plugin): EnrichmentQueue
+    {
+        $prop = (new \ReflectionObject($plugin))->getProperty('queue');
+        $prop->setAccessible(true);
+
+        return $prop->getValue($plugin);
+    }
+
+    /**
+     * Swap in a queue with a controlled clock and an explicit in-flight
+     * window, so window behaviour is observable without waiting on wall time.
+     * onEnable() never rebuilds the queue, so injection order is free.
+     */
+    private function injectQueue(MusicBrainzPlugin $plugin, float &$now, int $window): EnrichmentQueue
+    {
+        $queue = new EnrichmentQueue(1.0, 10000, static function () use (&$now): float {
+            return $now;
+        }, $window);
+
+        $prop = (new \ReflectionObject($plugin))->getProperty('queue');
+        $prop->setAccessible(true);
+        $prop->setValue($plugin, $queue);
+
+        return $queue;
+    }
+
+    /**
+     * phlix-musicbrainz-006 (pins 1-2): a running leg must observe its own
+     * in-flight slot — that is what blocks the next timer coroutine — and a
+     * successful drain must leave the ledger empty.
+     */
+    public function testLegSeesItsOwnInFlightSlotAndReleasesItOnSuccess(): void
+    {
+        $plugin = $this->enabledPlugin();
+        $this->injectApi($plugin, new MusicBrainzApi($this->countingClient($this->recordingMatchResponses()), self::VALID_UA, 0));
+
+        $observed = [];
+        $repo = $this->createMock(ItemRepository::class);
+        $repo->method('findById')->willReturnCallback(
+            function (string $id) use (&$observed, $plugin): ?array {
+                // Read the live queue at leg time (window default 2).
+                $observed[] = $this->queueOf($plugin)->inFlightCount();
+
+                return [
+                    'id' => 'item-1',
+                    'name' => 'Test Track',
+                    'type' => 'track',
+                    'path' => '/music/a.flac',
+                    'metadata_json' => json_encode(['artist' => 'Test Artist']),
+                ];
+            }
+        );
+        $repo->expects($this->once())->method('update');
+
+        $plugin->onEnable($this->container($repo));
+
+        $plugin->onMediaItemAdded(new MediaItemAdded('item-1', 'lib-1', '/music/a.flac', 'track'));
+
+        $this->assertTrue($plugin->drainOne());
+        $this->assertSame([1], $observed, 'A running leg must hold exactly its own window slot.');
+        $this->assertSame(0, $plugin->inFlightCount(), 'A completed leg must free its slot.');
+        $this->assertSame(0, $plugin->queueSize());
+    }
+
+    /**
+     * phlix-musicbrainz-006 (pin 1): with the window full, a drain tick is
+     * refused outright — the pending backlog stays untouched — and dispatch
+     * resumes only when a completion frees a slot (and spacing allows).
+     */
+    public function testDrainTickIsRefusedWhileTheWindowIsFullOfInFlightLegs(): void
+    {
+        $now = 0.0;
+
+        $plugin = $this->enabledPlugin();
+        $this->injectApi($plugin, new MusicBrainzApi($this->countingClient([]), self::VALID_UA, 0));
+        $plugin->onEnable($this->container(null));
+        $queue = $this->injectQueue($plugin, $now, 1);
+
+        $plugin->onMediaItemAdded(new MediaItemAdded('item-1', 'lib-1', '/music/a.flac', 'track'));
+        $plugin->onMediaItemAdded(new MediaItemAdded('item-2', 'lib-1', '/music/b.flac', 'track'));
+        $this->assertSame(2, $plugin->queueSize());
+
+        // A leg that started before this tick owns the only window slot.
+        $queue->adoptInFlight('sibling-leg');
+
+        $this->assertFalse($plugin->drainOne(), 'Window-full must refuse the drain tick.');
+        $this->assertSame(2, $plugin->queueSize(), 'Refused dispatch must consume nothing.');
+
+        $this->assertTrue($queue->completeLeg('sibling-leg'));
+        $now = 1.0;
+        $this->assertTrue($plugin->drainOne(), 'Freeing the slot must re-open dispatch.');
+        $this->assertSame(1, $plugin->queueSize());
+        $this->assertSame(0, $plugin->inFlightCount());
+    }
+
+    /**
+     * phlix-musicbrainz-006 (pin 2): release is on completion — failure
+     * included. A leg whose repository throws must still free its slot, or
+     * one DB hiccup would deadlock the whole window.
+     */
+    public function testFailedLegStillReleasesTheWindowSlot(): void
+    {
+        $now = 0.0;
+
+        $plugin = $this->enabledPlugin();
+        $this->injectApi($plugin, new MusicBrainzApi($this->countingClient([]), self::VALID_UA, 0));
+
+        $observed = [];
+        $repo = $this->createStub(ItemRepository::class);
+        $repo->method('findById')->willReturnCallback(
+            function (string $id) use (&$observed, $plugin): array {
+                $observed[] = $this->queueOf($plugin)->inFlightCount();
+                throw new \RuntimeException('DB exploded');
+            }
+        );
+
+        $plugin->onEnable($this->container($repo));
+        $this->injectQueue($plugin, $now, 1);
+
+        $plugin->onMediaItemAdded(new MediaItemAdded('item-1', 'lib-1', '/music/a.flac', 'track'));
+
+        $this->assertTrue($plugin->drainOne(), 'Exploded leg still reports its dispatch.');
+        $this->assertSame([1], $observed, 'The failing leg still owned its slot while running.');
+        $this->assertSame(0, $plugin->inFlightCount(), 'A failed leg must not poison the window.');
+
+        $plugin->onMediaItemAdded(new MediaItemAdded('item-2', 'lib-1', '/music/b.flac', 'track'));
+        $now = 1.0;
+        $this->assertTrue($plugin->drainOne(), 'The next leg must dispatch right after the release.');
+        $this->assertSame(0, $plugin->inFlightCount());
+    }
+
+    /**
+     * phlix-musicbrainz-006 (rebuild carry-over): configure() replaces the
+     * queue; a leg dispatched before the rebuild must still own (and be able
+     * to free) its slot on the new instance, while pending work carries too.
+     */
+    public function testConfigureRebuildCarriesInFlightLedger(): void
+    {
+        $now = 0.0;
+
+        $plugin = $this->enabledPlugin();
+        $this->injectApi($plugin, new MusicBrainzApi($this->countingClient([]), self::VALID_UA, 0));
+        $plugin->onEnable($this->container(null));
+        $oldQueue = $this->injectQueue($plugin, $now, 2);
+
+        $oldQueue->adoptInFlight('leg-in-flight');
+        $oldQueue->enqueue('pending-item');
+
+        $plugin->configure([
+            'enabled' => true,
+            'user_agent' => self::VALID_UA,
+            'auto_enrich' => true,
+            'fetch_album_art' => false,
+            'search_depth' => 'fast',
+            'rate_limit_delay' => 1100,
+        ]);
+
+        $this->assertSame(1, $plugin->inFlightCount(), 'The in-flight slot must survive the rebuild.');
+        $this->assertSame(1, $plugin->queueSize(), 'Pending backlog carry stays intact.');
+
+        // The real completion lands on the NEW instance — it must bind.
+        $newQueue = $this->queueOf($plugin);
+        $this->assertTrue(
+            $newQueue->completeLeg('leg-in-flight'),
+            'Completion after rebuild must free the carried slot, not no-op on the dead instance.'
+        );
+        $this->assertSame(0, $plugin->inFlightCount());
+
+        // The fresh queue uses the wall clock; first dispatch is immediate.
+        $this->assertTrue($plugin->drainOne());
+        $this->assertSame(0, $plugin->queueSize());
+        $this->assertSame(0, $plugin->inFlightCount());
     }
 }

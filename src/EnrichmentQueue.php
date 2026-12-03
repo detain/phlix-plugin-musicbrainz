@@ -27,6 +27,18 @@ namespace Phlix\Plugin\MusicBrainz;
  * lifetime of the plugin instance in a resident worker and is bounded by
  * {@see self::$maxSize} so a runaway scan can never grow it without limit.
  *
+ * Dispatch is gated TWICE (phlix-musicbrainz-006): by the spacing floor AND
+ * by an in-flight window. On the host every timer callback runs in a fresh
+ * coroutine, so spacing alone released legs faster than they finished — a
+ * full leg spans ~5 paced slots, and each overlapping leg pinned its loaded
+ * row and parsed copy while contending the API's per-host semaphore. The
+ * window (default {@see self::DEFAULT_IN_FLIGHT_WINDOW}, the semaphore size)
+ * is a hard second gate: a dispatched id stays in the in-flight ledger until
+ * the drain reports completion via {@see self::completeLeg()} — success and
+ * failure alike — and no new leg starts while the ledger is at the cap. The
+ * maxSize bound covers PENDING ids only; in-flight ids never count against
+ * it, so draining can never shrink the admission budget.
+ *
  * @package Phlix\Plugin\MusicBrainz
  * @since 0.4.0
  */
@@ -38,11 +50,22 @@ final class EnrichmentQueue
      */
     private const MIN_INTERVAL_FLOOR_SECONDS = 1.0;
 
+    /**
+     * Default in-flight dispatch window: the API layer's per-host semaphore
+     * size (MusicBrainzApi::MAX_CONCURRENT_PER_HOST, the 2-permit law). A
+     * pinning test guards the pairing, so changing either side alone reddens
+     * until both move together.
+     */
+    public const DEFAULT_IN_FLIGHT_WINDOW = 2;
+
     /** @var list<string> FIFO of pending media-item IDs. */
     private array $queue = [];
 
     /** @var array<string, true> Membership set for O(1) deduplication. */
     private array $pending = [];
+
+    /** @var array<string, true> Dispatched ids whose legs have not completed. */
+    private array $inFlight = [];
 
     /** Monotonic timestamp (seconds) of the last dispatch, null if none yet. */
     private ?float $lastDispatchedAt = null;
@@ -50,24 +73,30 @@ final class EnrichmentQueue
     /** Minimum seconds that must elapse between two dispatches. */
     private float $minIntervalSeconds;
 
-    /** Hard cap on queued items to bound memory in a long-lived worker. */
+    /** Hard cap on PENDING items to bound memory in a long-lived worker. */
     private int $maxSize;
+
+    /** Maximum concurrent in-flight legs (dispatch window, floor 1). */
+    private int $inFlightWindow;
 
     /** @var callable(): float Monotonic clock returning seconds. */
     private $clock;
 
     /**
      * @param float                 $minIntervalSeconds Requested spacing; clamped up to the 1s floor.
-     * @param int                   $maxSize            Maximum queued items.
+     * @param int                   $maxSize            Maximum PENDING items (in-flight ids excluded).
      * @param (callable(): float)|null $clock           Injectable monotonic clock (seconds) for tests.
+     * @param int                   $inFlightWindow     Maximum concurrent in-flight legs; clamped up to 1.
      */
     public function __construct(
         float $minIntervalSeconds = 1.0,
         int $maxSize = 10000,
-        ?callable $clock = null
+        ?callable $clock = null,
+        int $inFlightWindow = self::DEFAULT_IN_FLIGHT_WINDOW
     ) {
         $this->minIntervalSeconds = max(self::MIN_INTERVAL_FLOOR_SECONDS, $minIntervalSeconds);
         $this->maxSize = max(1, $maxSize);
+        $this->inFlightWindow = max(1, $inFlightWindow);
         $this->clock = $clock ?? static fn (): float => hrtime(true) / 1_000_000_000.0;
     }
 
@@ -75,7 +104,10 @@ final class EnrichmentQueue
      * Add a media-item ID to the queue.
      *
      * Deduplicates against items already pending and refuses to grow past
-     * {@see self::$maxSize}.
+     * {@see self::$maxSize}. The cap and the dedup set are PENDING-scoped:
+     * an id already dispatched (in-flight) is neither counted nor deduped,
+     * exactly as before the window law (phlix-musicbrainz-006 keeps the
+     * admission semantics unchanged — only dispatch gains a gate).
      *
      * @param string $itemId Media item UUID.
      *
@@ -100,17 +132,28 @@ final class EnrichmentQueue
 
     /**
      * Pop the next item ONLY if the minimum interval since the last dispatch
-     * has elapsed; otherwise return null (throttled).
+     * has elapsed AND the in-flight window has a free slot; otherwise return
+     * null (throttled / window-full).
      *
-     * This is the throttle: even if the caller ticks faster than the
-     * interval, at most one item is released per {@see self::$minIntervalSeconds}.
+     * Two gates, one guarantee: the spacing releases at most one item per
+     * {@see self::$minIntervalSeconds}, and the window ledger refuses to
+     * start a leg while {@see self::$inFlight} already holds
+     * {@see self::$inFlightWindow} unfinished ones — so the drain can never
+     * outrun the API semaphore no matter how many timer coroutines tick
+     * (phlix-musicbrainz-006). A dispatched id is stamped in-flight here; it
+     * leaves the ledger only via {@see self::completeLeg()}.
      *
      * @return string|null Next media-item UUID, or null when the queue is
-     *                     empty or the caller is still inside the cool-down.
+     *                     empty, the caller is still inside the cool-down,
+     *                     or every window slot is in flight.
      */
     public function dequeueDue(): ?string
     {
         if ($this->queue === []) {
+            return null;
+        }
+
+        if (count($this->inFlight) >= $this->inFlightWindow) {
             return null;
         }
 
@@ -121,9 +164,65 @@ final class EnrichmentQueue
 
         $itemId = array_shift($this->queue);
         unset($this->pending[$itemId]);
+        $this->inFlight[$itemId] = true;
         $this->lastDispatchedAt = $now;
 
         return $itemId;
+    }
+
+    /**
+     * Report a dispatched leg as finished (success OR failure) and free its
+     * window slot. The drain calls this exactly once per released id; an
+     * unknown id is an honest no-op (returns false) so a completion landing
+     * after a queue rebuild that did not carry the ledger cannot corrupt
+     * accounting.
+     */
+    public function completeLeg(string $itemId): bool
+    {
+        if (!isset($this->inFlight[$itemId])) {
+            return false;
+        }
+
+        unset($this->inFlight[$itemId]);
+
+        return true;
+    }
+
+    /**
+     * Seed a leg as already in-flight without dispatching it (rebuild
+     * carry-over): {@see MusicBrainzPlugin::configure()} re-adopts the
+     * pre-rebuild ledger so a leg completing after a settings save frees the
+     * slot on the queue that will service it. Idempotent per id.
+     */
+    public function adoptInFlight(string $itemId): void
+    {
+        $this->inFlight[$itemId] = true;
+    }
+
+    /**
+     * Number of legs currently dispatched-but-not-completed.
+     */
+    public function inFlightCount(): int
+    {
+        return count($this->inFlight);
+    }
+
+    /**
+     * Snapshot of the in-flight item IDs (rebuild carry-over seam).
+     *
+     * @return list<string>
+     */
+    public function inFlightIds(): array
+    {
+        return array_keys($this->inFlight);
+    }
+
+    /**
+     * Configured in-flight dispatch window (post-clamp).
+     */
+    public function inFlightWindow(): int
+    {
+        return $this->inFlightWindow;
     }
 
     /**
