@@ -81,6 +81,22 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     private bool $enabled = false;
     private bool $drainTimerStarted = false;
     private ?int $drainTimerId = null;
+    /**
+     * Test seam for the arm step (phlix-musicbrainz-016): when set, the
+     * arming helper calls this instead of `\Workerman\Timer::add()`.
+     * Signature `fn(float $intervalSeconds, callable(): void $tick): mixed`
+     * — only an int return counts as a successful arm.
+     *
+     * @var (callable(float, callable(): void): mixed)|null
+     */
+    private $drainTimerAddSeam;
+    /**
+     * Test seam for the delete step: when set, the disarm helper calls this
+     * instead of `\Workerman\Timer::del()`. Signature `fn(int $timerId): void`.
+     *
+     * @var (callable(int): void)|null
+     */
+    private $drainTimerDelSeam;
     /** MBS-10: one-time warning latch for the queue-cap refusal. */
     private bool $queueFullWarned = false;
     /** MBS-21: one-time warning latch for the isConfigured() decline. */
@@ -99,6 +115,28 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         $this->api = $this->buildApi();
         $this->enricher = new MetadataEnricher($this->api, $this->settings, $this->logger);
         $this->queue = $this->buildQueue();
+    }
+
+    /**
+     * Install fake implementations of the drain timer's arm/release steps
+     * (phlix-musicbrainz-016/046/047).
+     *
+     * @internal Host code must NEVER call this. The plugin's own test suite
+     *           replaces `Workerman\Timer` behaviour because arm-failure
+     *           retry, empty-queue disarm and re-enable re-arm cannot be
+     *           reproduced under PHPUnit without a live event loop; the
+     *           seam callables are read exactly where the real Timer calls
+     *           would be.
+     *
+     * @param (callable(float, callable(): void): mixed)|null $add Stands in for Timer::add; int return = armed
+     * @param (callable(int): void)|null                      $del Stands in for Timer::del
+     *
+     * @return void
+     */
+    public function setDrainTimerSeamsForTesting(?callable $add, ?callable $del): void
+    {
+        $this->drainTimerAddSeam = $add;
+        $this->drainTimerDelSeam = $del;
     }
 
     /**
@@ -150,8 +188,12 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         // MBS-11: the live drain timer was armed at the OLD interval; del it
         // and re-add at the rebuilt queue's interval. Disarm resets the
         // armed state first, so repeat configure() never double-arms.
-        if ($this->drainTimerStarted) {
-            $this->disarmDrainTimer();
+        // phlix-musicbrainz-046/047: the re-arm follows WORK, not history —
+        // an armed-but-empty timer is released instead of re-ticking on
+        // nothing, and a carry-over backlog re-arms even when the
+        // pre-rebuild timer was already empty-disarmed or failed to arm.
+        $this->disarmDrainTimer();
+        if (!$this->queue->isEmpty()) {
             $this->ensureDrainTimerStarted();
         }
     }
@@ -183,6 +225,16 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
 
         $itemRepo = $container->get(ItemRepository::class);
         $this->itemRepository = $itemRepo instanceof ItemRepository ? $itemRepo : null;
+
+        // phlix-musicbrainz-047: a disable→enable cycle disarms (onDisable)
+        // but KEEPS the queue — without this re-arm the carried backlog
+        // waits for a fresh MediaItemAdded that may never arrive after a
+        // maintenance window. An empty queue stays disarmed (the idle-tick
+        // law of phlix-musicbrainz-046): the next enqueue arms via
+        // {@see self::onMediaItemAdded()}.
+        if (!$this->queue->isEmpty()) {
+            $this->ensureDrainTimerStarted();
+        }
 
         $this->logger->info('MusicBrainz: plugin enabled', [
             'user_agent' => Log::logSafe($this->settings->userAgent),
@@ -295,6 +347,14 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     {
         $itemId = $this->queue->dequeueDue();
         if ($itemId === null) {
+            // phlix-musicbrainz-046: a tick that finds the queue EMPTY (as
+            // opposed to throttled or window-full — both keep work pending)
+            // is the backlog's end: release the timer so an idle plugin
+            // stops paying a fresh coroutine per tick on the host loop.
+            if ($this->drainTimerStarted && $this->queue->isEmpty()) {
+                $this->disarmDrainTimer();
+            }
+
             return false;
         }
 
@@ -318,6 +378,14 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
             // past the window. A queue rebuilt mid-leg by configure() carries
             // the ledger forward, so the release lands on the right instance.
             $this->queue->completeLeg($itemId);
+        }
+
+        // phlix-musicbrainz-046: dispatching the LAST pending id emptied the
+        // queue — the same idle-tick law as the empty branch above, applied
+        // right where the backlog actually ends so the timer never idles
+        // between the final leg and a hypothetical next tick.
+        if ($this->drainTimerStarted && $this->queue->isEmpty()) {
+            $this->disarmDrainTimer();
         }
 
         return true;
@@ -528,14 +596,20 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     }
 
     /**
-     * Delete the live drain timer (when its id was captured and a loop is
-     * alive) and reset the arming state.
+     * Delete the live drain timer (when its id was captured and a delete
+     * path exists) and reset the arming state, so a later
+     * {@see self::ensureDrainTimerStarted()} can arm cleanly — the disarm
+     * half of the 046/047 lifecycle (empty-disarm, enable/enqueue re-arm).
      */
     private function disarmDrainTimer(): void
     {
-        if ($this->drainTimerId !== null && class_exists(\Workerman\Timer::class)) {
+        if ($this->drainTimerId !== null) {
             try {
-                \Workerman\Timer::del($this->drainTimerId);
+                if ($this->drainTimerDelSeam !== null) {
+                    ($this->drainTimerDelSeam)($this->drainTimerId);
+                } elseif (class_exists(\Workerman\Timer::class)) {
+                    \Workerman\Timer::del($this->drainTimerId);
+                }
             } catch (\Throwable) {
                 // No live event loop — the timer died with its worker.
             }
@@ -546,28 +620,48 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     }
 
     /**
-     * Lazily arm the background drain timer the first time an item is queued.
+     * Lazily arm the background drain timer the first time work is pending.
      *
      * Guarded so it is a no-op outside a Workerman runtime (CLI/tests): the
      * timer is optional and the queue can also be drained explicitly.
+     *
+     * phlix-musicbrainz-016: the armed flag is set ONLY on an int timer id.
+     * A `Timer::add()` that answers with anything else (false/null) has
+     * FAILED just as surely as one that throws; the old code latched the
+     * flag on the return-value path, the guard then refused every retry for
+     * the process lifetime, and a whole backlog sat undrained in silence.
+     * A failed arm (throw or non-int id) leaves the state untouched so the
+     * next enqueue/enable/configure that finds work pending retries.
      */
     private function ensureDrainTimerStarted(): void
     {
-        if ($this->drainTimerStarted || !class_exists(\Workerman\Timer::class)) {
+        if ($this->drainTimerStarted) {
             return;
         }
 
+        $tick = function (): void {
+            $this->drainOne();
+        };
+
         try {
-            $timerId = \Workerman\Timer::add(
-                $this->queue->minIntervalSeconds(),
-                function (): void {
-                    $this->drainOne();
-                }
-            );
-            $this->drainTimerId = is_int($timerId) ? $timerId : null;
-            $this->drainTimerStarted = true;
+            if ($this->drainTimerAddSeam !== null) {
+                $timerId = ($this->drainTimerAddSeam)($this->queue->minIntervalSeconds(), $tick);
+            } elseif (class_exists(\Workerman\Timer::class)) {
+                $timerId = \Workerman\Timer::add($this->queue->minIntervalSeconds(), $tick);
+            } else {
+                // No Workerman runtime (CLI, plain PHPUnit): the timer is
+                // unavailable and stays retriable via the drain seam.
+                return;
+            }
         } catch (\Throwable) {
-            // Not inside a Workerman event loop — drain must be driven manually.
+            // Not inside a Workerman event loop — stay unarmed so a later
+            // arm retries; the drain can also be driven manually.
+            return;
+        }
+
+        if (is_int($timerId)) {
+            $this->drainTimerId = $timerId;
+            $this->drainTimerStarted = true;
         }
     }
 

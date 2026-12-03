@@ -289,6 +289,14 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
      * state that cannot exist (and silently swallowed logging if it ever
      * did happen).
      */
+    /**
+     * M-MUSICBRAINZ-32 (style group): the logger property is initialised in
+     * every construction path (`?? new NullLogger()`) and never reassigned
+     * to null, so it must be declared non-nullable — the old
+     * `?LoggerInterface` + six `$this->logger?->` calls implied a null
+     * state that cannot exist (and silently swallowed logging if it ever
+     * did happen).
+     */
     public function testLoggerPropertyIsDeclaredNonNullable(): void
     {
         $type = (new \ReflectionClass(MusicBrainzPlugin::class))->getProperty('logger')->getType();
@@ -296,5 +304,66 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
         $this->assertInstanceOf(\ReflectionNamedType::class, $type);
         $this->assertFalse($type->allowsNull(), 'A never-null logger must not be declared nullable.');
         $this->assertSame('Psr\Log\LoggerInterface', $type->getName());
+    }
+
+    /**
+     * phlix-musicbrainz-046 (guard against over-correction): disarming keys
+     * on the queue being EMPTY, not on "this tick dispatched nothing". A
+     * throttled tick (spacing cool-down) or a window-full tick still has
+     * pending work — deleting the timer there would strand the backlog with
+     * nothing left to wake it. Two armed ticks over a still-non-empty queue
+     * must leave the timer live.
+     */
+    public function testThrottledTickOnPendingBacklogKeepsTimerArmed(): void
+    {
+        $plugin = new MusicBrainzPlugin();
+        $plugin->configure([
+            'enabled' => true,
+            'user_agent' => 'Test/1.0 (https://example.com/contact)',
+        ]);
+
+        $delCalls = [];
+        $plugin->setDrainTimerSeamsForTesting(
+            static fn (float $interval, callable $tick): int => 42,
+            static function (int $timerId) use (&$delCalls): void {
+                $delCalls[] = $timerId;
+            }
+        );
+        $flagProperty = (new \ReflectionObject($plugin))->getProperty('drainTimerStarted');
+        $flagProperty->setAccessible(true);
+
+        $plugin->onMediaItemAdded(new MediaItemAdded(
+            mediaItemId: 'item-1',
+            libraryId: 'lib-1',
+            type: 'track',
+            path: '/path/to/track.mp3'
+        ));
+        $plugin->onMediaItemAdded(new MediaItemAdded(
+            mediaItemId: 'item-2',
+            libraryId: 'lib-1',
+            type: 'track',
+            path: '/path/to/track2.mp3'
+        ));
+        $this->assertTrue((bool) $flagProperty->getValue($plugin), 'Enqueue arms the timer.');
+
+        // Tick 1: dispatches item-1 (leg completes synchronously here);
+        // item-2 is still pending, so the end-of-backlog disarm must NOT fire.
+        $this->assertTrue($plugin->drainOne());
+        $this->assertTrue(
+            (bool) $flagProperty->getValue($plugin),
+            'A dispatch that leaves work pending must keep the timer armed.'
+        );
+
+        // Tick 2: inside the 1s spacing floor, so dequeueDue() returns null
+        // while item-2 stays pending — the empty-queue check must see WORK
+        // and hold the timer.
+        $this->assertFalse($plugin->drainOne());
+        $this->assertTrue(
+            (bool) $flagProperty->getValue($plugin),
+            'A throttled tick over a NON-empty queue must keep the timer '
+            . 'armed — nothing is left to wake the stranded backlog.'
+        );
+        $this->assertSame([], $delCalls, 'Neither tick ended the backlog; Timer::del must not fire.');
+        $this->assertSame(1, $plugin->queueSize());
     }
 }

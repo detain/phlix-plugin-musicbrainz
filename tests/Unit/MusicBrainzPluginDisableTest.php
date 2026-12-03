@@ -4,8 +4,12 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
+use Phlix\Media\Library\ItemRepository;
 use Phlix\Plugin\MusicBrainz\MusicBrainzPlugin;
+use Phlix\Shared\Events\Library\MediaItemAdded;
 use PHPUnit\Framework\TestCase;
+use Psr\Container\ContainerInterface;
+use Psr\Log\NullLogger;
 use ReflectionMethod;
 use ReflectionObject;
 
@@ -121,5 +125,226 @@ final class MusicBrainzPluginDisableTest extends TestCase
         $type = (string) $property->getType();
         self::assertSame('?int', $type, 'The drain timer id slot must accept '
             . 'the int returned by Workerman Timer::add() and null otherwise.');
+    }
+
+    /**
+     * Install fake Timer::add()/Timer::del() callables on the plugin via the
+     * @internal test seam of phlix-musicbrainz-016/046/047, replacing the
+     * class_exists-guarded real calls that are no-ops under PHPUnit.
+     */
+    private function withTimerSeams(MusicBrainzPlugin $plugin, callable $add, callable $del): void
+    {
+        $plugin->setDrainTimerSeamsForTesting($add, $del);
+    }
+
+    private function drainTimerArmed(MusicBrainzPlugin $plugin): bool
+    {
+        $property = (new ReflectionObject($plugin))->getProperty('drainTimerStarted');
+        $property->setAccessible(true);
+
+        return (bool) $property->getValue($plugin);
+    }
+
+    private function drainTimerIdOf(MusicBrainzPlugin $plugin): ?int
+    {
+        $property = (new ReflectionObject($plugin))->getProperty('drainTimerId');
+        $property->setAccessible(true);
+
+        /** @var ?int $id */
+        $id = $property->getValue($plugin);
+
+        return $id;
+    }
+
+    private function enqueueTrack(MusicBrainzPlugin $plugin, string $itemId): void
+    {
+        $plugin->onMediaItemAdded(new MediaItemAdded(
+            mediaItemId: $itemId,
+            libraryId: 'lib-1',
+            type: 'track',
+            path: '/path/to/' . $itemId . '.mp3'
+        ));
+    }
+
+    /**
+     * phlix-musicbrainz-016: `Timer::add()` answering with a non-int (false
+     * on a wedged loop) is a FAILED arm exactly like a throw — the old code
+     * latched `drainTimerStarted` on the return path regardless, the guard
+     * then refused every later arm, and a whole backlog sat undrained for
+     * the process lifetime in silence. A failed arm must leave the state
+     * untouched so the next enqueue retries.
+     */
+    public function testNonIntTimerAddLeavesArmingUnlatchedAndRetryable(): void
+    {
+        $plugin = $this->configuredPlugin();
+
+        $armAttempts = 0;
+        $this->withTimerSeams(
+            $plugin,
+            function (float $interval, callable $tick) use (&$armAttempts): mixed {
+                $armAttempts++;
+
+                return $armAttempts === 1 ? false : 9;
+            },
+            static function (int $timerId): void {
+            }
+        );
+
+        $this->enqueueTrack($plugin, 'item-1');
+
+        self::assertSame(1, $armAttempts, 'The first enqueue must attempt one arm.');
+        self::assertFalse(
+            $this->drainTimerArmed($plugin),
+            'A non-int Timer::add() answer must NOT latch the armed flag — '
+            . 'the plugin believes it has a live timer it never got.'
+        );
+        self::assertNull($this->drainTimerIdOf($plugin));
+
+        $this->enqueueTrack($plugin, 'item-2');
+
+        self::assertSame(
+            2,
+            $armAttempts,
+            'A later enqueue that finds work pending must RETRY the arm — '
+            . 'the refusal to retry was the whole bug.'
+        );
+        self::assertTrue($this->drainTimerArmed($plugin));
+        self::assertSame(9, $this->drainTimerIdOf($plugin));
+    }
+
+    /**
+     * phlix-musicbrainz-046: the backlog's end is the timer's end. Once the
+     * queue drains empty the timer must be deleted (the host loop pays a
+     * fresh coroutine per tick ~86k times a day for an idle plugin), and the
+     * next enqueue must arm a new one — legal because the disarm resets the
+     * armed flag.
+     */
+    public function testEmptyQueueDisarmsTimerAndNextEnqueueReArms(): void
+    {
+        $plugin = $this->configuredPlugin();
+
+        $nextTimerId = 11;
+        $delCalls = [];
+        $this->withTimerSeams(
+            $plugin,
+            function (float $interval, callable $tick) use (&$nextTimerId): mixed {
+                return $nextTimerId++;
+            },
+            static function (int $timerId) use (&$delCalls): void {
+                $delCalls[] = $timerId;
+            }
+        );
+
+        $this->enqueueTrack($plugin, 'item-1');
+        self::assertTrue($this->drainTimerArmed($plugin));
+        $armedId = $this->drainTimerIdOf($plugin);
+        self::assertSame(11, $armedId);
+
+        self::assertTrue($plugin->drainOne(), 'The queued id must dispatch.');
+
+        self::assertSame(
+            [$armedId],
+            $delCalls,
+            'Dispatching the LAST pending id empties the queue — the tick '
+            . 'that ends the backlog must delete its own timer.'
+        );
+        self::assertFalse($this->drainTimerArmed($plugin));
+        self::assertNull($this->drainTimerIdOf($plugin));
+
+        $this->enqueueTrack($plugin, 'item-2');
+
+        self::assertTrue(
+            $this->drainTimerArmed($plugin),
+            'The next enqueue must re-arm against the disarmed state.'
+        );
+        self::assertSame(12, $this->drainTimerIdOf($plugin));
+    }
+
+    /**
+     * phlix-musicbrainz-046, the second half of the empty-law: a tick that
+     * FINDS the queue empty while still armed (on the host a sibling
+     * coroutine can empty it between ticks) is likewise the backlog's end —
+     * the empty-check lives on the decline path too, not only after a
+     * successful dispatch.
+     */
+    public function testIdleTickOnArmedEmptyQueueDisarms(): void
+    {
+        $plugin = $this->configuredPlugin();
+
+        $delCalls = [];
+        $this->withTimerSeams(
+            $plugin,
+            static fn (float $interval, callable $tick): int => 13,
+            static function (int $timerId) use (&$delCalls): void {
+                $delCalls[] = $timerId;
+            }
+        );
+
+        // Simulate the armed-but-idle state a live timer would face.
+        $mirror = new ReflectionObject($plugin);
+        $idProperty = $mirror->getProperty('drainTimerId');
+        $idProperty->setAccessible(true);
+        $idProperty->setValue($plugin, 13);
+        $flagProperty = $mirror->getProperty('drainTimerStarted');
+        $flagProperty->setAccessible(true);
+        $flagProperty->setValue($plugin, true);
+
+        self::assertFalse($plugin->drainOne(), 'Nothing was pending to dispatch.');
+
+        self::assertSame([13], $delCalls, 'An armed tick that finds the queue empty ends the backlog.');
+        self::assertFalse($this->drainTimerArmed($plugin));
+        self::assertNull($this->drainTimerIdOf($plugin));
+    }
+
+    /**
+     * phlix-musicbrainz-047: onDisable() KEEPS the queue contents (by design
+     * — the backlog is user work) but disarms the timer; onEnable() never
+     * re-armed, so a disable→enable cycle (maintenance window, admin toggle)
+     * left the carried backlog stalled until some unrelated fresh
+     * MediaItemAdded happened to arrive. Enable must re-arm the work it
+     * finds pending.
+     */
+    public function testEnableReArmsCarriedBacklogWithoutWaitingForNewEvent(): void
+    {
+        $plugin = $this->configuredPlugin();
+
+        $armAttempts = 0;
+        $delCalls = [];
+        $this->withTimerSeams(
+            $plugin,
+            function (float $interval, callable $tick) use (&$armAttempts): mixed {
+                $armAttempts++;
+
+                return 5 + $armAttempts;
+            },
+            static function (int $timerId) use (&$delCalls): void {
+                $delCalls[] = $timerId;
+            }
+        );
+
+        $this->enqueueTrack($plugin, 'item-1');
+        self::assertSame(1, $armAttempts, 'Enqueue arms the timer.');
+
+        $plugin->onDisable();
+        self::assertSame(1, $plugin->queueSize(), 'Disable keeps the backlog (M-MUSICBRAINZ-25 law).');
+        self::assertSame([6], $delCalls, 'Disable deletes the armed timer.');
+        self::assertFalse($this->drainTimerArmed($plugin));
+
+        $repoStub = $this->createStub(ItemRepository::class);
+        $container = $this->createStub(ContainerInterface::class);
+        $container->method('get')->willReturnCallback(
+            static fn (string $id): object => $id === ItemRepository::class ? $repoStub : new NullLogger()
+        );
+
+        $plugin->onEnable($container);
+
+        self::assertSame(
+            2,
+            $armAttempts,
+            'Re-enable over a pending backlog must arm WITHOUT waiting for a '
+            . 'fresh MediaItemAdded — the carried queue is the whole point.'
+        );
+        self::assertTrue($this->drainTimerArmed($plugin));
+        self::assertSame(7, $this->drainTimerIdOf($plugin));
     }
 }
