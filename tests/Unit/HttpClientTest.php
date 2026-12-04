@@ -29,35 +29,70 @@ final class HttpClientTest extends TestCase
 {
     private const ROUTER = __DIR__ . '/../Fixture/transport_router.php';
 
+    /**
+     * The `php -S` startup banner, which reports the port the kernel handed
+     * to the server's own bind (phlix-musicbrainz-050, see setUpBeforeClass).
+     */
+    private const STARTED_BANNER = '/Development Server \(http:\/\/127\.0\.0\.1:(\d{1,5})\) started/';
+
     /** @var resource|false|null */
     private static mixed $serverProcess = null;
 
     private static int $port = 0;
 
+    private static string $serverLog = '';
+
+    /**
+     * phlix-musicbrainz-050: the old shape bound :0 only to LEARN a free
+     * port, closed that probe socket, then asked `php -S` to re-bind the
+     * same number — a close→re-bind window in which a parallel host could
+     * steal the port, surfacing as flaky connection errors mis-diagnosable
+     * as code. Here the server process itself binds :0 — the single bind of
+     * the listening socket — and the test learns the kernel-assigned port
+     * from the startup banner, so no handoff window exists at all.
+     */
     public static function setUpBeforeClass(): void
     {
-        $probe = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
-        if ($probe === false) {
-            throw new RuntimeException('Could not reserve a local test port: ' . $errstr);
+        $log = tempnam(sys_get_temp_dir(), 'mb-transport-');
+        if ($log === false) {
+            throw new RuntimeException('Could not create the local test server log.');
         }
-        $name = (string)stream_socket_get_name($probe, false);
-        fclose($probe);
-        $port = (int)substr($name, (int)strrpos($name, ':') + 1);
-        if ($port <= 0) {
-            throw new RuntimeException('Could not derive a local test port from "' . $name . '".');
-        }
-        self::$port = $port;
+        self::$serverLog = (string)$log;
 
         $descriptors = [
             0 => ['file', '/dev/null', 'r'],
             1 => ['file', '/dev/null', 'a'],
-            2 => ['file', '/dev/null', 'a'],
+            2 => ['file', self::$serverLog, 'a'],
         ];
-        $process = proc_open([PHP_BINARY, '-S', '127.0.0.1:' . $port, self::ROUTER], $descriptors, $pipes);
+        $process = proc_open([PHP_BINARY, '-S', '127.0.0.1:0', self::ROUTER], $descriptors, $pipes);
         if (!is_resource($process)) {
+            self::removeServerLog();
+
             throw new RuntimeException('Could not start the local transport test server.');
         }
         self::$serverProcess = $process;
+
+        $port = 0;
+        $deadline = microtime(true) + 5.0;
+        while (microtime(true) < $deadline) {
+            $banner = @file_get_contents(self::$serverLog);
+            if (is_string($banner) && preg_match(self::STARTED_BANNER, $banner, $matches) === 1) {
+                $port = (int)$matches[1];
+                break;
+            }
+            $status = proc_get_status($process);
+            if ($status['running'] === false) {
+                break;
+            }
+            usleep(20000);
+        }
+        if ($port <= 0) {
+            self::stopServer();
+            self::removeServerLog();
+
+            throw new RuntimeException('Local transport test server never reported its bound port.');
+        }
+        self::$port = $port;
 
         $deadline = microtime(true) + 5.0;
         while (microtime(true) < $deadline) {
@@ -75,12 +110,14 @@ final class HttpClientTest extends TestCase
         }
 
         self::stopServer();
+        self::removeServerLog();
         throw new RuntimeException('Local transport test server did not become ready within 5s.');
     }
 
     public static function tearDownAfterClass(): void
     {
         self::stopServer();
+        self::removeServerLog();
     }
 
     private static function stopServer(): void
@@ -90,6 +127,14 @@ final class HttpClientTest extends TestCase
             proc_close(self::$serverProcess);
         }
         self::$serverProcess = null;
+    }
+
+    private static function removeServerLog(): void
+    {
+        if (self::$serverLog !== '') {
+            @unlink(self::$serverLog);
+            self::$serverLog = '';
+        }
     }
 
     private static function endpoint(string $path): string
