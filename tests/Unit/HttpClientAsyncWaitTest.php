@@ -81,7 +81,9 @@ final class HttpClientAsyncWaitTest extends TestCase
      * Scripted transport: request() records the option bag it was handed and
      * resolves per disposition — 'respond' delivers $response synchronously
      * (standing in for the event loop), 'error' fires the error callback,
-     * 'hang' delivers nothing.
+     * 'error_then_respond' fires the error callback and THEN the success
+     * callback in the same dispatch (the completion-once probe), 'hang'
+     * delivers nothing.
      */
     private function scriptClient(string $disposition, ?object $response = null): object
     {
@@ -110,6 +112,17 @@ final class HttpClientAsyncWaitTest extends TestCase
                     return;
                 }
 
+                if ($this->disposition === 'error_then_respond' && $this->response !== null) {
+                    /** @var callable(\Throwable): void $error */
+                    $error = $options['error'];
+                    $error(new \RuntimeException('first completion wins'));
+                    /** @var callable(object): void $success */
+                    $success = $options['success'];
+                    $success($this->response);
+
+                    return;
+                }
+
                 if ($this->disposition === 'respond' && $this->response !== null) {
                     /** @var callable(object): void $success */
                     $success = $options['success'];
@@ -120,10 +133,46 @@ final class HttpClientAsyncWaitTest extends TestCase
     }
 
     /**
-     * @param array<string, mixed> $options
+     * Transport double whose error leg carries a caller-chosen Throwable —
+     * the shape the [phlix-musicbrainz-051] fence must scrub whatever the
+     * library (or a hostile venue) hands it.
      */
-    private function getAsync(object $client, string $url, array $options, int $timeout = 15): HttpResponse
+    private function scriptErrorClient(\Throwable $cause): object
     {
+        return new class ($cause) {
+            /** @var list<array{url: string, options: array<string, mixed>}> */
+            public array $dials = [];
+
+            public function __construct(private readonly \Throwable $cause)
+            {
+            }
+
+            /**
+             * @param array<string, mixed> $options
+             */
+            public function request(string $url, array $options = []): void
+            {
+                $this->dials[] = ['url' => $url, 'options' => $options];
+                /** @var callable(\Throwable): void $error */
+                $error = $options['error'];
+                $error($this->cause);
+            }
+        };
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     * @param (callable(string, array<string, string>): void)|null $sink
+     *   Transport-diagnostic recorder for the [051] legs; defaults to a
+     *   silent sink so unrelated cases never touch error_log.
+     */
+    private function getAsync(
+        object $client,
+        string $url,
+        array $options,
+        int $timeout = 15,
+        ?callable $sink = null
+    ): HttpResponse {
         $httpClient = new HttpClient(
             $timeout,
             static fn (array $config): object => $client,
@@ -131,6 +180,10 @@ final class HttpClientAsyncWaitTest extends TestCase
                 // No-op sleeper: the deadline must come from the monotonic
                 // clock, never from how long each iteration happens to sleep.
                 unset($microseconds);
+            },
+            false,
+            $sink ?? static function (string $event, array $context): void {
+                unset($event, $context);
             }
         );
 
@@ -210,6 +263,218 @@ final class HttpClientAsyncWaitTest extends TestCase
         $this->assertNull($result->status, 'An async error resolves as a transport failure.');
         $this->assertFalse($result->ok());
         $this->assertFalse($result->notFound(), 'A transport error is not a "known absent" verdict.');
+    }
+
+    /**
+     * [phlix-musicbrainz-051] leg one: the error arrival must classify — the
+     * transport logs the cause identity (class + message, through the shared
+     * Log fence) instead of dropping it, and completes the exchange exactly
+     * once. A duplicate arrival afterwards changes nothing, logs nothing.
+     */
+    public function testAsyncErrorCallbackClassifiesCauseAndCompletesOnce(): void
+    {
+        $records = [];
+        $sink = static function (string $event, array $context) use (&$records): void {
+            $records[] = ['event' => $event, 'context' => $context];
+        };
+
+        $client = $this->scriptClient('error');
+        $result = $this->getAsync(
+            $client,
+            'https://musicbrainz.org/ws/2/artist/mbid-51a',
+            [],
+            15,
+            $sink
+        );
+
+        $this->assertNull($result->status);
+        $this->assertCount(1, $records, 'The transport reports the error arrival exactly once.');
+        $this->assertSame('MusicBrainz: async transport error', $records[0]['event']);
+        $this->assertSame('RuntimeException', $records[0]['context']['cause']);
+        $this->assertSame('scripted async failure', $records[0]['context']['error']);
+        $this->assertSame(
+            'https://musicbrainz.org/ws/2/artist/mbid-51a',
+            $records[0]['context']['target'],
+            'The dial target rides the diagnostic line through the fence.'
+        );
+
+        // A duplicate arrival on the completed exchange is inert state-wise;
+        // assert against a SEPARATE fresh exchange that the shared client
+        // still answers cleanly (the per-exchange record law, MBS-13).
+        $error = $client->dials[0]['options']['error'];
+        $error(new \RuntimeException('late duplicate'));
+        $this->assertCount(1, $records, 'Completion-once: a duplicate error arrival neither re-completes nor re-logs.');
+    }
+
+    /**
+     * [phlix-musicbrainz-051] completion seam in the hostile direction: when
+     * the library dispatches error THEN success on one exchange, the first
+     * completion wins — the success leg may not resurrect a response for a
+     * caller the error leg already answered.
+     */
+    public function testAsyncErrorThenSuccessSameDispatchCompletesOnce(): void
+    {
+        $records = [];
+        $sink = static function (string $event, array $context) use (&$records): void {
+            $records[] = ['event' => $event, 'context' => $context];
+        };
+
+        $client = $this->scriptClient(
+            'error_then_respond',
+            $this->makeResponse(200, 'should-never-win')
+        );
+        $result = $this->getAsync(
+            $client,
+            'https://musicbrainz.org/ws/2/release/mbid-51b',
+            [],
+            15,
+            $sink
+        );
+
+        $this->assertNull($result->status, 'The success leg is inert after the error already completed the exchange.');
+        $this->assertNotSame('should-never-win', $result->body);
+        $this->assertCount(1, $records, 'Exactly the one completing error is classified.');
+    }
+
+    /**
+     * [phlix-musicbrainz-051] leg two: a throw from any conversion leg of
+     * the SUCCESS callback (here the body read) must not escape the
+     * completion seam into the library's dispatch context. It lands on the
+     * shared transport-failure shape and surfaces with its cause identity
+     * on the transport's own line.
+     */
+    public function testAsyncSuccessCallbackThrowIsContainedAndClassified(): void
+    {
+        $records = [];
+        $sink = static function (string $event, array $context) use (&$records): void {
+            $records[] = ['event' => $event, 'context' => $context];
+        };
+
+        $response = new class () {
+            public function getStatusCode(): int
+            {
+                return 200;
+            }
+
+            public function getBody(): string
+            {
+                throw new \LogicException('hostile body leg exploded');
+            }
+
+            public function getHeaderLine(string $name): string
+            {
+                unset($name);
+
+                return '';
+            }
+        };
+
+        $client = $this->scriptClient('respond', $response);
+        $result = $this->getAsync(
+            $client,
+            'https://musicbrainz.org/ws/2/artist/mbid-51c',
+            [],
+            15,
+            $sink
+        );
+
+        $this->assertNull($result->status, 'A contained success-callback throw reads as the shared transport failure.');
+        $this->assertNull($result->body);
+        $this->assertCount(1, $records, 'The contained throw is reported exactly once.');
+        $this->assertSame('MusicBrainz: async success callback threw', $records[0]['event']);
+        $this->assertSame('LogicException', $records[0]['context']['cause']);
+        $this->assertSame('hostile body leg exploded', $records[0]['context']['error']);
+
+        // The sealed exchange leaves the shared client perfectly usable:
+        // the next exchange completes normally through the same paths.
+        $fresh = $this->scriptClient('respond', $this->makeResponse(200, 'clean-slate'));
+        $second = $this->getAsync(
+            $fresh,
+            'https://musicbrainz.org/ws/2/artist/mbid-51d',
+            [],
+            15,
+            $sink
+        );
+        $this->assertSame(200, $second->status);
+        $this->assertSame('clean-slate', $second->body);
+        $this->assertCount(1, $records, 'The clean exchange logs nothing.');
+    }
+
+    /**
+     * The diagnostic leg must sanitize the library's exception text through
+     * the shared Log fence (S-musicbrainz-12): control/format characters can
+     * forge adjacent log lines, and an unbounded hostile message must not
+     * bloat the sink. The fence caps codepoints and scrubs \p{Cc}\p{Cf}.
+     */
+    public function testAsyncTransportLogCausePassesThroughTheSharedLogFence(): void
+    {
+        $records = [];
+        $sink = static function (string $event, array $context) use (&$records): void {
+            $records[] = ['event' => $event, 'context' => $context];
+        };
+
+        $hostile = "forged\nsecond\x00nul \u{200E}mark " . str_repeat('x', 600);
+        $client = $this->scriptErrorClient(new \RuntimeException($hostile));
+        $result = $this->getAsync(
+            $client,
+            "https://musicbrainz.org/ws/2/artist/mbid-fence\tforge",
+            [],
+            15,
+            $sink
+        );
+
+        $this->assertNull($result->status);
+        $this->assertCount(1, $records);
+        $error = $records[0]['context']['error'];
+        $target = $records[0]['context']['target'];
+
+        $this->assertSame(
+            0,
+            preg_match('/[\p{Cc}\p{Cf}]/u', $error) ?? 0,
+            'Control/format characters must never reach the sink (log-forging fence).'
+        );
+        $this->assertSame(0, preg_match('/[\p{Cc}\p{Cf}]/u', $target) ?? 0);
+        $this->assertStringContainsString('forged', $error);
+        $this->assertLessThanOrEqual(256, mb_strlen($error), 'The fence caps codepoints, not bytes.');
+        $this->assertSame(\Phlix\Plugin\MusicBrainz\Log::VALUE_MAX_CHARS, mb_strlen($error));
+    }
+
+    /**
+     * The production default sink is live: with no seam injected, one
+     * classified error arrival writes exactly one error_log line carrying
+     * the event text and the scrubbed cause identity.
+     */
+    public function testDefaultTransportLogSinkWritesErrorLogLine(): void
+    {
+        $file = tempnam(sys_get_temp_dir(), 'mb-s13-sink-');
+        $this->assertIsString($file);
+        /** @var string|false $previous */
+        $previous = ini_get('error_log');
+
+        try {
+            ini_set('error_log', $file);
+
+            $client = $this->scriptClient('error');
+            $http = new HttpClient(
+                15,
+                static fn (array $config): object => $client,
+                static function (int $microseconds): void {
+                    unset($microseconds);
+                }
+            );
+            $result = $http->get('https://musicbrainz.org/ws/2/artist/mbid-default-sink');
+
+            $this->assertNull($result->status);
+
+            $written = (string) file_get_contents($file);
+            $this->assertStringContainsString('MusicBrainz: async transport error', $written);
+            $this->assertStringContainsString('RuntimeException', $written);
+            $this->assertStringContainsString('scripted async failure', $written);
+            $this->assertStringContainsString('mbid-default-sink', $written);
+        } finally {
+            ini_set('error_log', is_string($previous) ? $previous : '');
+            unlink($file);
+        }
     }
 
     public function testAsyncLegGiveUpWaitsTheRealDeadlineAndLateCallbacksStayInert(): void

@@ -79,6 +79,19 @@ final class HttpClient implements HttpClientInterface
     private $asyncWaitSleeper;
 
     /**
+     * Transport-layer diagnostic emit seam [phlix-musicbrainz-051]: receives
+     * (event, scrubbed context) for async error arrivals and
+     * success-callback containment. Production defaults to one error_log
+     * line per event; tests inject a recorder. The API layer keeps its own
+     * per-request warnings — this seam is the transport's cause identity
+     * (which exception class actually fired), the piece the generic
+     * status===null failure could never carry.
+     *
+     * @var callable(string, array<string, string>): void
+     */
+    private $transportLogSink;
+
+    /**
      * True when the async factory was injected explicitly (test seam): the
      * cooperative leg is then selected without a resident Workerman runtime.
      */
@@ -109,16 +122,28 @@ final class HttpClient implements HttpClientInterface
      *   Test seam for the cooperative wait sleep; production passes nothing.
      * @param bool $allowLoopbackHttp
      *   Test seam: admit http://127.0.0.1 / localhost / [::1] fixture targets.
+     * @param (callable(string, array<string, string>): void)|null $transportLogSink
+     *   Test seam for the async transport's diagnostic line
+     *   [phlix-musicbrainz-051]; production passes nothing and gets an
+     *   error_log write per event.
      */
     public function __construct(
         int $timeout = 15,
         ?callable $asyncClientFactory = null,
         ?callable $asyncWaitSleeper = null,
-        bool $allowLoopbackHttp = false
+        bool $allowLoopbackHttp = false,
+        ?callable $transportLogSink = null
     ) {
         $this->timeout = $timeout;
         $this->asyncSeamInjected = $asyncClientFactory !== null;
         $this->allowLoopbackHttp = $allowLoopbackHttp;
+        $this->transportLogSink = $transportLogSink
+            ?? static function (string $event, array $context): void {
+                error_log($event . ' ' . (string) json_encode(
+                    $context,
+                    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
+                ));
+            };
         $this->asyncClientFactory = $asyncClientFactory
             ?? static fn (array $config): object => new \Workerman\Http\Client($config);
         $this->asyncWaitSleeper = $asyncWaitSleeper
@@ -302,11 +327,24 @@ final class HttpClient implements HttpClientInterface
      *
      * Redirect fence: `allow_redirects => ['max' => 0]` always makes the
      * library hand the 3xx itself to the success callback; get() follows
-     * (when asked) hop by hop, re-gating every Location. The library has no body-size option, so an
-     * async `maxResponseBytes` budget is enforced from the Content-Length
-     * hint first and from the converted body length second — a hostile
-     * endpoint can still make the library buffer one response before the
-     * refusal fires (the blocking fallback aborts mid-transfer).
+     * (when asked) hop by hop, re-gating every Location. The library has no
+     * body-size option, so an async `maxResponseBytes` budget is enforced
+     * from the Content-Length hint first and from the converted body length
+     * second — a hostile endpoint can still make the library buffer one
+     * response before the refusal fires (the blocking fallback aborts
+     * mid-transfer).
+     *
+     * Callback containment [phlix-musicbrainz-051]: every leg of both async
+     * callbacks — the budget check, the body/PSR-7 conversion, the response
+     * construction, and an error arrival — is run under a guard. A throw
+     * never escapes into the library's dispatch context (whose containment of
+     * a userland throw is not contractually clear): the exchange completes
+     * exactly once as the classified transport-failure shape, and the cause
+     * identity (class + message, through the shared Log fence) is emitted on
+     * the transport's own diagnostic line, which the generic
+     * status===null reading at the API layer can never carry. Late arrivals
+     * on an exchange the caller already gave up on (M-MUSICBRAINZ-35) stay
+     * fully inert, logging leg included.
      *
      * Host fence (M-MUSICBRAINZ-41, hoisted by MBS-2): enforced in get()
      * for BOTH transports — see {@see self::isAllowedTarget()}. A refused
@@ -350,44 +388,75 @@ final class HttpClient implements HttpClientInterface
             ],
         ]);
         $client->request($url, $request + [
-            'success' => static function ($response) use (&$state, $maxResponseBytes): void {
-                if ($state['abandoned']) {
+            'success' => function ($response) use (&$state, $maxResponseBytes, $url): void {
+                if ($state['abandoned'] || $state['done']) {
                     // Late arrival on an exchange whose caller already gave
-                    // up (M-MUSICBRAINZ-35): inert by law, never resurrect
-                    // a response for a caller that has moved on.
+                    // up (M-MUSICBRAINZ-35), or that the other callback
+                    // already completed [phlix-musicbrainz-051]: inert by
+                    // law — never resurrect, never complete twice.
                     unset($response);
 
                     return;
                 }
 
-                $status = (int)$response->getStatusCode();
-                $body = ($status >= 200 && $status < 400) ? (string)$response->getBody() : null;
-                $headers = [];
-                foreach (['etag', 'retry-after', 'location', 'content-length'] as $name) {
-                    $value = (string)$response->getHeaderLine($name);
-                    if ($value !== '') {
-                        $headers[$name] = $value;
+                try {
+                    $status = (int)$response->getStatusCode();
+                    $body = ($status >= 200 && $status < 400) ? (string)$response->getBody() : null;
+                    $headers = [];
+                    foreach (['etag', 'retry-after', 'location', 'content-length'] as $name) {
+                        $value = (string)$response->getHeaderLine($name);
+                        if ($value !== '') {
+                            $headers[$name] = $value;
+                        }
                     }
-                }
 
-                $declared = $headers['content-length'] ?? null;
-                if ($maxResponseBytes > 0 && self::overBudget($declared, $body, $maxResponseBytes)) {
-                    $state['response'] = HttpResponse::contentTooLarge();
+                    $declared = $headers['content-length'] ?? null;
+                    if ($maxResponseBytes > 0 && self::overBudget($declared, $body, $maxResponseBytes)) {
+                        $state['response'] = HttpResponse::contentTooLarge();
+                        $state['done'] = true;
+
+                        return;
+                    }
+
+                    $state['response'] = new HttpResponse($status, $body, $headers);
                     $state['done'] = true;
-
-                    return;
+                } catch (\Throwable $cause) {
+                    // [phlix-musicbrainz-051]: a throw from any conversion
+                    // leg used to escape into the library's dispatch
+                    // context. It is now contained at the completion seam:
+                    // the exchange lands on the shared transport-failure
+                    // shape — the same status===null contract the blocking
+                    // leg already keeps — and the cause identity surfaces
+                    // on the transport's diagnostic line instead of
+                    // vanishing.
+                    $state['response'] = HttpResponse::failure();
+                    $state['done'] = true;
+                    $this->reportTransportEvent('MusicBrainz: async success callback threw', $url, $cause);
                 }
-
-                $state['response'] = new HttpResponse($status, $body, $headers);
-                $state['done'] = true;
             },
-            'error' => static function ($exception) use (&$state): void {
-                unset($exception);
-                if ($state['abandoned']) {
+            'error' => function ($exception) use (&$state, $url): void {
+                if ($state['abandoned'] || $state['done']) {
+                    // Same inertness law as the success leg: a late or
+                    // duplicate arrival on a completed exchange changes
+                    // nothing, and logs nothing — the caller's own
+                    // transport-failure warning already carries the event.
+                    unset($exception);
+
                     return;
                 }
 
+                $state['response'] = HttpResponse::failure();
                 $state['done'] = true;
+
+                // [phlix-musicbrainz-051]: the transport knows WHICH failure
+                // fired (DNS, TLS, reset, timeout — the class is its
+                // identity); the generic status===null reading at the API
+                // layer cannot recover it. Classify and log instead of
+                // dropping the cause.
+                $cause = $exception instanceof \Throwable
+                    ? $exception
+                    : new \RuntimeException('async error callback received a non-throwable cause');
+                $this->reportTransportEvent('MusicBrainz: async transport error', $url, $cause);
             },
         ]);
 
@@ -415,6 +484,30 @@ final class HttpClient implements HttpClientInterface
         }
 
         return $state['response'];
+    }
+
+    /**
+     * The async transport's diagnostic line [phlix-musicbrainz-051]: one
+     * event, the scrubbed dial target, and the cause identity (exception
+     * class + message) — every untrusted fragment through the shared Log
+     * fence (S-musicbrainz-12) exactly as the API layer's own log sites do.
+     * The emit is best-effort by law: the sink is a seam (production writes
+     * error_log; a host log path can fail), and a sink throw must never
+     * re-open the completion seam this call sits behind — the exchange is
+     * already classified and completed when the emit is attempted.
+     */
+    private function reportTransportEvent(string $event, string $url, \Throwable $cause): void
+    {
+        $sink = $this->transportLogSink;
+        try {
+            $sink($event, [
+                'target' => Log::logSafe($url),
+                'cause' => Log::logSafe(get_class($cause)),
+                'error' => Log::logSafe($cause->getMessage()),
+            ]);
+        } catch (\Throwable $diagnostic) {
+            unset($diagnostic);
+        }
     }
 
     /**
