@@ -266,4 +266,38 @@ final class MusicBrainzApiImageTrustTest extends TestCase
 
         $this->assertNotNull($api->getFrontCover(self::REQUESTED_MBID));
     }
+
+    /**
+     * S-musicbrainz-11 (phlix-musicbrainz-012/033/034), cover-art fence:
+     * the API gate answers the transport's shared probe list — the very
+     * same HttpClientTest::FENCE_PROBE_CASES table — identically on its
+     * own side. The userinfo smuggle `x@coverartarchive.org` and the
+     * backslash suffix that once passed THIS gate alone now refuse; the
+     * canonical apex/subdomain spellings with the port absent or pinned
+     * to 443 still pass; and the archive.org mbid-bound leg is
+     * authority-pinned the same way (phlix-musicbrainz-033's port half
+     * reaches it through the shared law, not a copy).
+     */
+    public function testCoverArtFenceMatchesSharedProbeList(): void
+    {
+        $gate = new \ReflectionMethod(MusicBrainzApi::class, 'isSafeCoverArtUrl');
+        $gate->setAccessible(true);
+
+        foreach (HttpClientTest::FENCE_PROBE_CASES as [$url, $expected]) {
+            $this->assertSame(
+                $expected,
+                $gate->invoke(null, $url, self::REQUESTED_MBID),
+                'Cover-art fence must answer ' . $url . ' as ' . var_export($expected, true) . '.'
+            );
+        }
+
+        $this->assertFalse(
+            $gate->invoke(
+                null,
+                'https://archive.org:25/download/mbid-' . self::REQUESTED_MBID . '/image.bin',
+                self::REQUESTED_MBID
+            ),
+            'The archive.org leg is authority-pinned as well: no alternate-port dials.'
+        );
+    }
 }

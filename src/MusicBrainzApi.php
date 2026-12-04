@@ -935,7 +935,11 @@ final class MusicBrainzApi
      * 307 from coverartarchive.org straight onto archive.org/download/
      * mbid-<mbid>/…, so the $releaseMbid is threaded to every gate to keep
      * that second hop bound to the item it was requested for
-     * (phlix-musicbrainz-002).
+     * (phlix-musicbrainz-002). The gate is not a bare suffix test: like the
+     * transport's own fence it demands a pinned https authority — no
+     * userinfo, port 443 present-or-absent, canonically spelled host —
+     * before the trust set is consulted (S-musicbrainz-11), so the API and
+     * transport answers agree on every probe shape.
      *
      * @param mixed  $url         Image URL candidate
      * @param string $releaseMbid Gated release MBID the archive.org leg binds to
@@ -1107,10 +1111,20 @@ final class MusicBrainzApi
     }
 
     /**
-     * True only for https URLs inside the cover-art trust set: the Cover
-     * Art Archive domain itself or a subdomain of it (exact or suffix host
-     * match), OR archive.org (or a subdomain) whose path lies inside the
-     * requested release's own item directory.
+     * True only for pinned-https authorities inside the cover-art trust
+     * set: the Cover Art Archive domain itself or a subdomain of it (exact
+     * or true-subdomain host match), OR archive.org (or a subdomain) whose
+     * path lies inside the requested release's own item directory.
+     *
+     * The authority shape is law, not style (S-musicbrainz-11): the gate
+     * runs through HttpClient::isPinnedHttpsAuthority() — the very law the
+     * transport's own fence composes — so no userinfo smuggle
+     * (`https://x@coverartarchive.org/`), no off-port dial
+     * (`:25`-style alternate ports), and no non-canonical host
+     * (`evil.com\.coverartarchive.org`, empty labels) passes either fence;
+     * parse_url hands back raw authority text and WHATWG/curl terminate it
+     * at a backslash, so the canonical check must precede any suffix test
+     * (phlix-musicbrainz-012/033/034).
      *
      * archive.org joins the trust set only because the live CAA shape is a
      * 307 from coverartarchive.org onto archive.org/download/mbid-<mbid>/…
@@ -1127,13 +1141,13 @@ final class MusicBrainzApi
     private static function isSafeCoverArtUrl(string $url, string $releaseMbid): bool
     {
         $parts = parse_url($url);
-        if (!is_array($parts) || ($parts['scheme'] ?? '') !== 'https') {
+        if (!is_array($parts) || !HttpClient::isPinnedHttpsAuthority($parts)) {
             return false;
         }
 
         $host = strtolower((string)($parts['host'] ?? ''));
 
-        if ($host === 'coverartarchive.org' || str_ends_with($host, '.coverartarchive.org')) {
+        if (HttpClient::hostMatchesTrustedDomain($host, 'coverartarchive.org')) {
             return true;
         }
 
@@ -1157,7 +1171,7 @@ final class MusicBrainzApi
             return false;
         }
 
-        if ($host !== 'archive.org' && !str_ends_with($host, '.archive.org')) {
+        if (!HttpClient::hostMatchesTrustedDomain($host, 'archive.org')) {
             return false;
         }
 

@@ -355,6 +355,57 @@ final class HttpClientTest extends TestCase
      * resolvable) keeps this hermetic on the off chance the gate leg were
      * ever weakened: refusal or dead DNS, no external contact either way.
      */
+    /**
+     * The shared probe list (S-musicbrainz-11): ONE table feeding both
+     * host fences. Cover-art-domain probes (both fences trust
+     * coverartarchive.org) plus the off-trust port case; every row's
+     * expected answer is identical for the transport's isAllowedTarget()
+     * and the API's isSafeCoverArtUrl(). MusicBrainzApiImageTrustTest
+     * iterates THIS constant through its own fence, so "the two fences
+     * accept/reject identically" is pinned against a single list instead
+     * of two copies that could drift.
+     *
+     * @var list<array{0: string, 1: bool}>
+     */
+    public const FENCE_PROBE_CASES = [
+        ['https://evil.com\\.coverartarchive.org/img', false],
+        ['https://x@coverartarchive.org/img', false],
+        ['https://musicbrainz.org:25/ws/2', false],
+        ['https://coverartarchive.org:80/img', false],
+        ['https://.coverartarchive.org/img', false],
+        ['https://coverartarchive..org/img', false],
+        ['https:///img', false],
+        ['https://coverartarchive.org/img', true],
+        ['https://coverartarchive.org:443/img', true],
+        ['https://covers.coverartarchive.org/img', true],
+        ['https://COVERARTARCHIVE.ORG/img', true],
+    ];
+
+    /**
+     * S-musicbrainz-11 (phlix-musicbrainz-012/033/034), transport fence:
+     * canonical hosts — port absent or pinned to 443 — pass; the
+     * backslash-authority suffix, the userinfo smuggle, the off-port
+     * dials, and the empty/double-label garbage all refuse BEFORE any
+     * suffix comparison runs. Both postures (initial dial and hop).
+     */
+    public function testTransportFenceOnSharedProbeList(): void
+    {
+        $gate = new \ReflectionMethod(HttpClient::class, 'isAllowedTarget');
+        $gate->setAccessible(true);
+        $transport = new HttpClient(5);
+
+        foreach (self::FENCE_PROBE_CASES as [$url, $expected]) {
+            foreach ([false, true] as $isHop) {
+                $this->assertSame(
+                    $expected,
+                    $gate->invoke($transport, $url, $isHop),
+                    'Transport fence must answer ' . $url . ' (hop=' . var_export($isHop, true)
+                        . ') as ' . var_export($expected, true) . '.'
+                );
+            }
+        }
+    }
+
     public function testForeignHostOnMbidShapedPathIsRefusedWithoutDialing(): void
     {
         $result = (new HttpClient(5))->get('https://evil.example.invalid/download/mbid-0a0b/y.jpg');

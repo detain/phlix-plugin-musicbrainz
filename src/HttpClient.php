@@ -490,13 +490,76 @@ final class HttpClient implements HttpClientInterface
     private const ARCHIVE_ORG_DOWNLOAD_PREFIX = '/download/mbid-';
 
     /**
-     * Parse a dial target into "may we touch the network for this": https
-     * only, no userinfo in any position, host exactly on the trust set or a
-     * true subdomain of it — archive.org excepted, which is admitted only
-     * on its mbid item-download shape (see ARCHIVE_ORG_HOST). An
-     * unparseable URL is illegal — refuse. In the fixture posture
-     * ($allowLoopbackHttp, never production) an initial (non-hop) target
-     * may additionally be http to a loopback host.
+     * Canonical DNS spelling law (S-musicbrainz-11): the character class
+     * [a-z0-9._-] with alphanumeric edges and no empty labels. Rejects the
+     * authority-terminator family (backslash, `@`, `%`, space, control
+     * bytes, non-ASCII) and the dot-garbage shapes BEFORE any suffix
+     * comparison — parse_url hands back the raw authority text, and
+     * WHATWG/curl terminate it at characters like a backslash, so
+     * `evil.com\.coverartarchive.org` would otherwise suffix-match a
+     * trusted domain while the socket dials the attacker's host
+     * (phlix-musicbrainz-012).
+     */
+    public static function isCanonicalHostname(string $host): bool
+    {
+        if ($host === '' || str_contains($host, '..')) {
+            return false;
+        }
+
+        return preg_match('/\A[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?\z/', $host) === 1;
+    }
+
+    /**
+     * The authority half of the fence law, shared by BOTH host fences
+     * (S-musicbrainz-11, phlix-musicbrainz-012/033/034): https only, no
+     * userinfo in any position, the port pinned to the default — absent or
+     * exactly 443, never a smuggled alternate like :25 — and the host a
+     * canonically spelled DNS name (lowercase after folding). This
+     * transport's isAllowedTarget() and the API layer's cover-art gate
+     * (MusicBrainzApi::isSafeCoverArtUrl) both run through here, so the
+     * two fences cannot drift apart on authority shape.
+     *
+     * @param array<string, int|string> $parts parse_url() output of a dial target
+     */
+    public static function isPinnedHttpsAuthority(array $parts): bool
+    {
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            return false;
+        }
+
+        if (($parts['scheme'] ?? '') !== 'https') {
+            return false;
+        }
+
+        if (($parts['port'] ?? 443) !== 443) {
+            return false;
+        }
+
+        return self::isCanonicalHostname(strtolower((string)($parts['host'] ?? '')));
+    }
+
+    /**
+     * Exact host or a TRUE subdomain of one trusted domain: the suffix arm
+     * carries its own dot, so containment lookalikes like
+     * `coverartarchive.org.evil.example` fail, and non-canonical hosts
+     * never reach this comparison at all (the caller must run
+     * {@see self::isPinnedHttpsAuthority()} first).
+     */
+    public static function hostMatchesTrustedDomain(string $host, string $trusted): bool
+    {
+        return $host === $trusted || str_ends_with($host, '.' . $trusted);
+    }
+
+    /**
+     * Parse a dial target into "may we touch the network for this": a
+     * pinned https authority — no userinfo in any position, port 443
+     * present-or-absent, canonically spelled host (see
+     * {@see self::isPinnedHttpsAuthority()}) — whose host sits exactly on
+     * the trust set or as a true subdomain of it — archive.org excepted,
+     * which is admitted only on its mbid item-download shape (see
+     * ARCHIVE_ORG_HOST). An unparseable URL is illegal — refuse. In the
+     * fixture posture ($allowLoopbackHttp, never production) an initial
+     * (non-hop) target may additionally be http to a loopback host.
      */
     private function isAllowedTarget(string $url, bool $isHop): bool
     {
@@ -528,13 +591,22 @@ final class HttpClient implements HttpClientInterface
             return false;
         }
 
+        // S-musicbrainz-11 (phlix-musicbrainz-012/033): the canonical
+        // authority pin runs BEFORE the trust-set comparison — the raw
+        // suffix test alone let backslash-authority smuggles and off-port
+        // dials through. The API-side cover-art gate composes the very
+        // same law, so the two fences answer alike on every probe.
+        if (!self::isPinnedHttpsAuthority($parts)) {
+            return false;
+        }
+
         foreach (self::ALLOWED_HOSTS as $allowed) {
-            if ($host === $allowed || str_ends_with($host, '.' . $allowed)) {
+            if (self::hostMatchesTrustedDomain($host, $allowed)) {
                 return true;
             }
         }
 
-        if ($host === self::ARCHIVE_ORG_HOST || str_ends_with($host, '.' . self::ARCHIVE_ORG_HOST)) {
+        if (self::hostMatchesTrustedDomain($host, self::ARCHIVE_ORG_HOST)) {
             $path = strtolower((string)($parts['path'] ?? ''));
 
             return str_starts_with($path, self::ARCHIVE_ORG_DOWNLOAD_PREFIX);
