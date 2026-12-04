@@ -854,12 +854,14 @@ final class MusicBrainzApi
      *
      * Results are memoized per release MBID in a deliberately tiny FIFO
      * window with byte- and time-bounded entries (M-MUSICBRAINZ-34): a
-     * successful rendition stays until evicted or over the ceiling, and a
-     * null verdict ("no art", or the failure collapse) stays only for the
-     * null-TTL window so one archive blip cannot fossilize as no-art for
+     * successful rendition that fits the entry ceiling stays until evicted,
+     * and a null verdict ("no art", or the failure collapse) stays only for
+     * the null-TTL window so one archive blip cannot fossilize as no-art for
      * the life of a resident worker. Re-resolving cover art on every
-     * enrichment of items from one album was pure waste — now it is only
-     * pure waste when the entry is genuinely worth retaining.
+     * enrichment of items from one album was pure waste; the memo stops it
+     * for every entry worth keeping. A rendition over the byte ceiling is
+     * served, not retained: it reaches its caller but never a slot, so the
+     * next call re-resolves it rather than crowd kept art out.
      *
      * @param string $releaseMbid MusicBrainz release ID
      *

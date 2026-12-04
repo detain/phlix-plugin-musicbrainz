@@ -151,9 +151,12 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     {
         $this->settings = MusicBrainzSettings::fromArray($settings);
         // M-MUSICBRAINZ-26: one enabled-truth. The settings object already
-        // normalizes the raw value with a (bool) cast; re-reading the raw
-        // array with a strict === true compare gave plugin and settings a
-        // split vote for any truthy non-bool (e.g. 1) — the plugin stayed
+        // parses the raw value strictly (parseStrictBool, M-MUSICBRAINZ-37:
+        // a parse, not a cast — bool, int 0/1 and the legacy strings
+        // 'true'/'false'/'1'/'0' take the value they spell, all else falls
+        // to the fail-closed default). Re-reading the raw array with a
+        // strict === true compare gave plugin and settings a split vote for
+        // any accepted truthy non-bool shape (e.g. 1) — the plugin stayed
         // dead while the admin UI showed it enabled.
         $this->enabled = $this->settings->enabled;
         // A fresh configuration may fix (or re-break) the gate: re-arm the
