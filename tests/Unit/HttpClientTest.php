@@ -363,7 +363,12 @@ final class HttpClientTest extends TestCase
      * and the API's isSafeCoverArtUrl(). MusicBrainzApiImageTrustTest
      * iterates THIS constant through its own fence, so "the two fences
      * accept/reject identically" is pinned against a single list instead
-     * of two copies that could drift.
+     * of two copies that could drift. The glued-suffix rows (no dot before
+     * the trusted apex) carry the tooth on the dot-boundary arm of
+     * HttpClient::hostMatchesTrustedDomain(): a dotless str_ends_with
+     * regression would accept them, and the mbid-shaped path on the
+     * archive.org row is what makes the transport fence — not just the
+     * cover-art gate — reach its suffix test.
      *
      * @var list<array{0: string, 1: bool}>
      */
@@ -375,6 +380,8 @@ final class HttpClientTest extends TestCase
         ['https://.coverartarchive.org/img', false],
         ['https://coverartarchive..org/img', false],
         ['https:///img', false],
+        ['https://evilcoverartarchive.org/img', false],
+        ['https://notarchive.org/download/mbid-x/y', false],
         ['https://coverartarchive.org/img', true],
         ['https://coverartarchive.org:443/img', true],
         ['https://covers.coverartarchive.org/img', true],
