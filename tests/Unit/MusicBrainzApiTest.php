@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
 use PHPUnit\Framework\TestCase;
+use Phlix\Plugin\MusicBrainz\MetadataEnricher;
 use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
 use Phlix\Plugin\MusicBrainz\MusicBrainzSettings;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
@@ -406,6 +407,174 @@ final class MusicBrainzApiTest extends TestCase
 
         $this->assertCount(2, $client->urls, 'An empty listing re-pays — only non-empty verdicts are retained.');
         $this->assertSame([], $this->resultMemoStore());
+    }
+
+    /**
+     * phlix-musicbrainz-005 [S-musicbrainz-10b]: per-entry ceiling mirror of
+     * the ETag law (M-MUSICBRAINZ-34) — a verdict serializing past 256 KiB
+     * reaches its caller but never takes a slot, and its refusal must not
+     * evict a healthy entry on the way out. The unretained verdict re-pays.
+     */
+    public function testOversizedResultMemoVerdictIsServedNotRetained(): void
+    {
+        $small = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $big = '46e86bb0-da81-fc70-4f3a-17ae0ab7c8e2';
+        $client = new class ($small, $big) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function __construct(private readonly string $small, private readonly string $big)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+                if (str_contains($url, $this->big)) {
+                    return HttpResponse::fromBody((string) json_encode([
+                        'id' => $this->big,
+                        'name' => str_repeat('x', 300 * 1024),
+                    ]));
+                }
+
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $this->small,
+                    'name' => 'Healthy Artist',
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $api->getArtist($small);
+        $bigVerdict = $api->getArtist($big);
+
+        $this->assertNotNull($bigVerdict, 'An oversized verdict is SERVED to its caller.');
+        $this->assertSame(
+            300 * 1024,
+            strlen((string) ($bigVerdict['name'] ?? '')),
+            'The full value arrives, unmangled.'
+        );
+
+        $memo = $this->resultMemoStore();
+        $this->assertCount(1, $memo, 'The oversized verdict is never RETAINED.');
+        $this->assertArrayHasKey(
+            'artist|' . $small . '|aliases+tags+genres',
+            $memo,
+            'The refusal must not evict the healthy entry.'
+        );
+
+        $bytesProperty = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemoBytes');
+        $this->assertSame(
+            $memo['artist|' . $small . '|aliases+tags+genres']['bytes'],
+            $bytesProperty->getValue(),
+            'Tracked bytes cover only what is held.'
+        );
+
+        $api->getArtist($big);
+        $this->assertCount(3, $client->urls, 'Served-not-retained: the repeat re-pays the slot.');
+    }
+
+    /**
+     * phlix-musicbrainz-005 [S-musicbrainz-10b] — the acceptance leg the card
+     * names: the SECOND enrichment of the same item re-pays only the unbounded
+     * query leg. The entity tail the finding pointed at — release lookup →
+     * cover-art listing → artist lookup — answers entirely from the bounded
+     * memo with ZERO HTTP calls, and the produced data is identical.
+     */
+    public function testResultMemoAnswersTheEnricherTailOnRescanWithoutTransport(): void
+    {
+        $recording = '1a1b1c1d-2e3f-4a5b-6c7d-8e9f0a1b2c3d';
+        $release = '46e86bb0-da81-fc70-4f3a-17ae0ab7c8e2';
+        $artist = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+
+        // Pattern order follows the harness law (MetadataEnricherAlbumArtTest):
+        // the Cover Art Archive host precedes the release path — the CAA URL
+        // embeds /release/. Entity URLs stay distinct from /ws/2/recording.
+        $client = new class ($recording, $release, $artist) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $dialed = [];
+
+            public function __construct(
+                private readonly string $recording,
+                private readonly string $release,
+                private readonly string $artist
+            ) {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->dialed[] = $url;
+
+                if (str_contains($url, 'coverartarchive.org')) {
+                    return HttpResponse::fromBody((string) json_encode([
+                        'images' => [['front' => true, 'image' => 'https://covers.coverartarchive.org/i/tail']],
+                    ]));
+                }
+
+                if (str_contains($url, '/ws/2/release/' . $this->release)) {
+                    return HttpResponse::fromBody((string) json_encode([
+                        'id' => $this->release,
+                        'title' => 'Memoized Tail Album',
+                        'date' => '2026-05-04',
+                        'country' => 'US',
+                    ]));
+                }
+
+                if (str_contains($url, '/ws/2/artist/' . $this->artist)) {
+                    return HttpResponse::fromBody((string) json_encode([
+                        'id' => $this->artist,
+                        'name' => 'Tail Artist',
+                        'sort-name' => 'Artist, Tail',
+                    ]));
+                }
+
+                if (str_contains($url, '/ws/2/recording')) {
+                    return HttpResponse::fromBody((string) json_encode([
+                        'recordings' => [[
+                            'id' => $this->recording,
+                            'title' => 'Rescan Tail Track',
+                            'length' => 210000,
+                            'score' => 100,
+                            'artist-credit' => [[
+                                'name' => 'Tail Artist',
+                                'joinphrase' => '',
+                                'artist' => ['id' => $this->artist, 'name' => 'Tail Artist'],
+                            ]],
+                            'releases' => [['id' => $this->release]],
+                        ]],
+                    ]));
+                }
+
+                return HttpResponse::failure();
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $enricher = new MetadataEnricher($api, new MusicBrainzSettings());
+
+        $first = $enricher->enrich('Rescan Tail Track', 'Tail Artist');
+        $this->assertTrue($first->hasAlbumArt, 'The art leg ran the CAA listing on the first pass.');
+        $this->assertNotSame([], $first->albumData, 'The release leg landed on the first pass.');
+        $this->assertNotSame([], $first->artistData, 'The artist leg landed on the first pass.');
+        $this->assertCount(
+            4,
+            $client->dialed,
+            'The first pass pays the full tail: query, release, cover-art listing, artist.'
+        );
+
+        $second = $enricher->enrich('Rescan Tail Track', 'Tail Artist');
+        $rescanDials = array_slice($client->dialed, 4);
+
+        $this->assertSame(
+            $first->toArray(),
+            $second->toArray(),
+            'A rescan must produce byte-identical enrichment — the memo answers, it does not degrade.'
+        );
+        $this->assertSame(
+            ['https://musicbrainz.org/ws/2/recording'],
+            $rescanDials,
+            'The rescan re-pays ONLY the unbounded query leg; release, cover-art and artist cost zero HTTP.'
+        );
     }
 
     /**
