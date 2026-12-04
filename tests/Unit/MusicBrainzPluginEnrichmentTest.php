@@ -298,6 +298,124 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
     }
 
     /**
+     * phlix-musicbrainz-038 (lost-update conviction): a host-side
+     * metadata_json update landing INSIDE the multi-second enrich leg must
+     * survive the persist. The fake repository serves the pre-update row on
+     * the leg-start read and the host-corrected row on the persist-time
+     * re-read; the written blob must carry the HOST keys (the stale
+     * leg-start copy never contained them — the old whole-map write silently
+     * clobbered them) while the `musicbrainz` namespace stays ours, and the
+     * leg must still perform exactly ONE DB write.
+     */
+    public function testHostSideMetadataUpdateLandingMidLegSurvivesPersist(): void
+    {
+        $repo = new class extends ItemRepository {
+            public int $findByIdCalls = 0;
+            public int $updateCalls = 0;
+            /** @var array<string, mixed>|null */
+            public ?array $written = null;
+
+            public function findById(string $id): ?array
+            {
+                $this->findByIdCalls++;
+                // Call 2 is the persist-time re-read: the scanner rewrote
+                // metadata_json inside the leg window (corrected artist +
+                // a brand-new id3 section).
+                $afterHostUpdate = $this->findByIdCalls >= 2;
+
+                return [
+                    'id' => 'item-1',
+                    'name' => 'Test Track',
+                    'type' => 'track',
+                    'path' => '/music/a.flac',
+                    'metadata_json' => json_encode($afterHostUpdate
+                        ? ['artist' => 'Scanner-Corrected Artist', 'id3' => ['album' => 'Host Album']]
+                        : ['artist' => 'Test Artist']),
+                ];
+            }
+
+            public function update(string $id, array $data): void
+            {
+                $this->updateCalls++;
+                $this->written = $data;
+            }
+        };
+
+        $plugin = $this->enabledPlugin();
+        $this->injectApi($plugin, new MusicBrainzApi($this->countingClient($this->recordingMatchResponses()), self::VALID_UA, 0));
+        $plugin->onEnable($this->container($repo));
+
+        $plugin->onMediaItemAdded(new MediaItemAdded('item-1', 'lib-1', '/music/a.flac', 'track'));
+
+        $this->assertTrue($plugin->drainOne());
+
+        $this->assertSame(2, $repo->findByIdCalls, 'Leg-start read plus the persist-time re-read — no more.');
+        $this->assertSame(1, $repo->updateCalls, 'The guard adds a read, never a second write.');
+
+        $metadata = is_array($repo->written) ? ($repo->written['metadata_json'] ?? null) : null;
+        $this->assertIsArray($metadata);
+        // Other-keys law: the mid-leg host update survives the persist.
+        $this->assertSame('Scanner-Corrected Artist', $metadata['artist'] ?? null);
+        $this->assertSame(['album' => 'Host Album'], $metadata['id3'] ?? null);
+        // Section-scoped law: the musicbrainz namespace is ours.
+        $this->assertSame('Test Track', $metadata['musicbrainz']['tracks']['title'] ?? null);
+    }
+
+    /**
+     * phlix-musicbrainz-038 (fallback arm): a row DELETED inside the leg
+     * window leaves the persist on the leg-start map — the guard neither
+     * invents an empty write nor skips the final update (host-side no-op for
+     * a vanished id), keeping the pre-guard shape for that race.
+     */
+    public function testPersistFallsBackToLegStartMapWhenRowVanishesMidLeg(): void
+    {
+        $repo = new class extends ItemRepository {
+            public int $findByIdCalls = 0;
+            public int $updateCalls = 0;
+            /** @var array<string, mixed>|null */
+            public ?array $written = null;
+
+            public function findById(string $id): ?array
+            {
+                $this->findByIdCalls++;
+                if ($this->findByIdCalls >= 2) {
+                    return null;
+                }
+
+                return [
+                    'id' => 'item-1',
+                    'name' => 'Test Track',
+                    'type' => 'track',
+                    'path' => '/music/a.flac',
+                    'metadata_json' => json_encode(['artist' => 'Test Artist']),
+                ];
+            }
+
+            public function update(string $id, array $data): void
+            {
+                $this->updateCalls++;
+                $this->written = $data;
+            }
+        };
+
+        $plugin = $this->enabledPlugin();
+        $this->injectApi($plugin, new MusicBrainzApi($this->countingClient($this->recordingMatchResponses()), self::VALID_UA, 0));
+        $plugin->onEnable($this->container($repo));
+
+        $plugin->onMediaItemAdded(new MediaItemAdded('item-1', 'lib-1', '/music/a.flac', 'track'));
+
+        $this->assertTrue($plugin->drainOne());
+
+        $this->assertSame(2, $repo->findByIdCalls);
+        $this->assertSame(1, $repo->updateCalls);
+
+        $metadata = is_array($repo->written) ? ($repo->written['metadata_json'] ?? null) : null;
+        $this->assertIsArray($metadata);
+        $this->assertSame('Test Artist', $metadata['artist'] ?? null, 'Vanished-row fallback keeps the leg-start keys.');
+        $this->assertSame('Test Track', $metadata['musicbrainz']['tracks']['title'] ?? null);
+    }
+
+    /**
      * M-MUSICBRAINZ-12: host metadata_json is open-ended mixed (ID3-style
      * multi-value tags persist as arrays). Before the boundary parse, an
      * array artist/duration flowed raw into strict_types ?string/?int params
@@ -425,7 +543,14 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
         $plugin->onMediaItemAdded(new MediaItemAdded('item-1', 'lib-1', '/music/a.flac', 'track'));
 
         $this->assertTrue($plugin->drainOne());
-        $this->assertSame([1], $observed, 'A running leg must hold exactly its own window slot.');
+        // phlix-musicbrainz-038: a leg now reads twice — at start and inside
+        // persist() immediately before its single write. Both reads happen
+        // while the leg owns its slot, so EVERY observation must be exactly 1
+        // (the pin's law is slot ownership, not the call count).
+        $this->assertNotSame([], $observed);
+        foreach ($observed as $seen) {
+            $this->assertSame(1, $seen, 'A running leg must hold exactly its own window slot.');
+        }
         $this->assertSame(0, $plugin->inFlightCount(), 'A completed leg must free its slot.');
         $this->assertSame(0, $plugin->queueSize());
     }

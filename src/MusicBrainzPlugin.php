@@ -520,7 +520,21 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      * carries the previously persisted section forward, so one failed leg of
      * one enrichment can never silently erase a complete earlier result.
      *
-     * @param MediaItem $mediaItem Loaded item (source of existing metadata).
+     * Lost-update guard (phlix-musicbrainz-038): the row is read at leg
+     * START, but an enrich leg spends seconds of MusicBrainz/CAA HTTP, so a
+     * host-side `metadata_json` update landing inside that window used to be
+     * silently clobbered by the whole-map write of the stale leg-start copy.
+     * The row is now RE-READ immediately before the write and merged
+     * SECTION-SCOPED: the `musicbrainz` namespace is ours (the new result
+     * carry-forward-merged over the persisted section as seen in the FRESHEST
+     * view), every other key takes the fresh value. The guard is a read only
+     * — the leg still performs exactly one DB write. A row deleted mid-leg
+     * falls back to the leg-start map, keeping the persist shape the pre-
+     * guard code wrote for that race (the host-side update then no-ops).
+     *
+     * @param MediaItem $mediaItem Loaded item (fallback source of existing
+     *                             metadata when the persist-time re-read
+     *                             finds no row).
      */
     private function persist(string $itemId, MediaItem $mediaItem, MetadataEnrichmentResult $result): void
     {
@@ -530,7 +544,14 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
 
         $enriched = $result->toArray();
 
-        $metadata = $mediaItem->metadata;
+        // phlix-musicbrainz-038: fresh view immediately before the write.
+        // Routing the re-read through MediaItem::fromRow keeps the host's
+        // metadata_json decode law identical to the leg-start read.
+        $freshRow = $this->itemRepository->findById($itemId);
+        $metadata = $freshRow === null
+            ? $mediaItem->metadata
+            : MediaItem::fromRow($freshRow)->metadata;
+
         $prior = is_array($metadata['musicbrainz'] ?? null) ? $metadata['musicbrainz'] : [];
 
         foreach (['artist', 'album', 'tracks'] as $section) {
