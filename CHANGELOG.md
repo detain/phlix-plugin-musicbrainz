@@ -1,0 +1,290 @@
+# Changelog — phlix-plugin-musicbrainz
+
+All notable changes to this plugin are documented here. The format follows
+Keep a Changelog; versions follow SemVer. Dates are commit dates; SHAs point
+at the introducing commits on `master`. Catalog release entries are built from
+git tags — the published tags are `v0.1.0` (lightweight, `dc5e736`), `v0.2.0`
+(annotated, `ed37ee5`) and `v0.4.0` (annotated, `64e852c`).
+
+## Semver-era disclosure
+
+`plugin.json` has declared **0.4.0** since `1367653` (2026-07-22). The 0.2.1
+(bumped by `720488e`, 2026-07-13) and 0.3.0 (bumped by `f47baa8`, 2026-07-20)
+lines were **never tagged**, and the `v0.4.0` tag was placed only on
+`64e852c` (2026-10-30), three months after the version bump. The phlix-plugins
+catalog pins release entries by tag with the version read from `plugin.json`
+at that tag, so the untagged windows below were resolvable only through the
+dev channel (default-branch HEAD pin); their behaviour first shipped to users
+in the tagged 0.4.0 release. The version sections below mirror the
+`plugin.json` declaration history; each is annotated tagged/untagged.
+
+## [Unreleased]
+
+- [S-musicbrainz-02] src/HttpClient.php: venue-gate the async transport selection (phlix-musicbrainz-001) — restates the host EventLoopTls idiom in-plugin: https under the Workerman\Events\Swoole event loop now takes the bounded blocking cURL leg, and the cooperative wait is admitted only inside a coroutine on that loop (cleartext); stale class-absence docblock premise corrected; [phlix-musicbrainz-030] async post-buffer budget cap remains a recorded residual, untouched by this change. 521db49f38970de736d498988fd55561eb47ced6
+
+- Cover-art trust set extended to archive.org, path-bound to the requested
+  release (phlix-musicbrainz-002): the live CAA shape is a 307 from
+  coverartarchive.org onto archive.org/download/mbid-<release-mbid>/…, and
+  listing image/thumbnails values name archive.org items outright, so the
+  CAA-only gate made fetch_album_art fail 100% on the live service.
+  MusicBrainzApi::isSafeCoverArtUrl now takes the gated release MBID and
+  admits archive.org (and subdomains) only when the path starts with
+  `/download/mbid-<that-mbid>/` (case-insensitive); HttpClient admits
+  archive.org only on the coarse `/download/mbid-*` shape. Foreign paths,
+  other releases' items, lookalike hosts and evil.com-on-a-mbid-path all
+  still refuse, undialed. Pinned by new archive.org legs in the image-trust
+  suite, a golden 307 live-shape walk (and its refused variants) in the
+  redirect-walk suite, and transport-gate tests in HttpClientTest.
+
+- [S-musicbrainz-04] src/MusicBrainzApi.php: limiter permits are never held across pacing parks, and non-coroutine multi-second parks are refused instead of slept (phlix-musicbrainz-003) — requestWithLimiting() now parks (applyRateLimiting) BEFORE acquiring the SV-4.5 per-host permit, so a permit bounds only the live exchange; a serial non-coroutine caller under the production blocking sleeper can never legally park beyond one rateLimitDelay, so any longer wait (open backoff/Retry-After window) throws before the transport and before consuming a pacing reservation, collapsing through the M-MUSICBRAINZ-04 law (one warning, empty result) instead of freezing the worker for up to 60s; test-owned sleeper seams keep observing parks (M-MUSICBRAINZ-08 pins intact); pins: refusal/self-heal/seam-exemption legs + dual-venue coroutine probe that all MAX_CONCURRENT_PER_HOST limiter tokens stay free during a park; both new legs mutation-proven against the old shapes. 52b4c49ad0cb772f20eb67ff660cc4f9d3c8e8b2
+
+### Fixed / Changed — enrichment leg economy (phlix-musicbrainz-014, phlix-musicbrainz-015)
+
+- `MusicBrainzApi::getRelease()` default include vocabulary dropped: the
+  shipped default used to be `['recordings', 'artist-rels', 'release-rels']`
+  — a vocabulary the sole production caller
+  (`MetadataEnricher::fetchAlbumData()`) never reads. Everything it extracts
+  (title, date, country, barcode, label-info, artist-credit, media[].format,
+  asin) lives in the BASE ws/2 release shape, while `inc=recordings` embeds
+  the full tracklist — multi-megabyte bodies burning the JSON byte budget and
+  churning the shared response memo. The default is now `[]` and an empty
+  vocabulary ships no `inc` query key at all (the request URL carries no
+  `recordings+artist-rels+release-rels`); explicit callers are unaffected
+  (pins: `MusicBrainzApiTest::testGetReleaseDefaultShipsNoIncludeVocabulary`,
+  `testGetReleaseExplicitIncStillShipsTheVocabulary`).
+- Album-art presence no longer dials image bytes: new
+  `MusicBrainzApi::hasCoverArt(string): bool` answers from the Cover Art
+  Archive listing alone — any image row (front or Primary) means art. The
+  enrichment leg (`MetadataEnricher::resolveAlbumAndArt()`) previously
+  reached the same boolean through `getFrontCover()`, dialing a rendition
+  through the paced 1 req/s limiter and buffering up to 10 MiB of bytes that
+  were base64-encoded solely so a null/non-null test could survive —
+  persistence stores a boolean marker either way. Listings ride the ETag
+  memo and negative cache at the request layer. The MBID shape gate refuses
+  before any dial (MBS-5 law); a failed fetch collapses to false and the
+  monotone persist marker (`MusicBrainzPlugin::persist()`) keeps a
+  previously-seen true. Pins: `MusicBrainzCoverArtTest::testHasCoverArt*` (5,
+  dial-census exact), `MetadataEnricherAlbumArtTest` (5, rewritten to presence
+  + zero-byte-dial counting).
+- Internal type tightening following the presence law:
+  `MetadataEnrichmentResult::$albumArtBase64` (`?string` blob) became
+  `$hasAlbumArt` (`bool`); `toArray()['album_art']` is now the boolean
+  presence marker (the stored shape is unchanged — persist always replaced
+  the blob with the boolean before writing). `getFrontCover()`, `fetchImage()`
+  and the cover memo keep their full blob contracts untouched for callers
+  that genuinely want the rendition.
+
+Gates: phpunit targeted (acceptance filter `AlbumArt|CoverArt`: 27T/64A OK;
+touched/adjacent files: 155T/569A + 98T/260A + re-run 18T/46A, all OK),
+phpstan level 9 `src` [OK] (repo neon; CI scope), phpcs PSR12 `src` clean
+(CI shape) and clean on the rewritten test file.
+
+### CARRIER (replay-era, appended 2026-12-04)
+
+Canonical carrier: cc05a5c697ea4df1859abb1671bc9a4163be8c52 on GitHub
+origin/master (6dcb12ad..cc05a5c fast-forward, ls-remote-verified).
+
+- The FIRST carrier commit landed against a stale base: the seat read the
+  shared local tree /home/sites/phlix/phlix-plugin-musicbrainz (master at
+  27855184897641dbf7362d82c24e5ec411cfb048) as its origin and committed
+  there in place (local commit cc7ade3ef3efd72550f664eb5df99521d8889368).
+  That commit is NOT the program origin's history; it sits only in the
+  shared local tree, which was left untouched afterwards (foreign state,
+  never reset/rewritten).
+- Orchestrator steer re-anchored the seat to git@github.com:detain/
+  phlix-plugin-musicbrainz; cc7ade3 was cherry-picked CLEAN (auto-merge on
+  src/MusicBrainzApi.php + tests/Unit/MusicBrainzApiTest.php, zero
+  conflicts) onto 6dcb12ad; the result is the pushed cc05a5c.
+
+Gates RE-RUN AT THE REPLAY TIP (supersede the pre-replay figures above):
+phpunit --no-coverage --filter 'AlbumArt|CoverArt': OK 28T/78A (chain
+mb-03 added one filter-matching test); adjacent API batch (10 files):
+OK 121T/356A; Enricher/Plugin batch (18 files): OK 136T/413A; phpstan
+level 9 src (repo neon): [OK] no errors; phpcs --standard=PSR12 on the
+four changed src files: clean.
+
+DEFECT DISCLOSURE (non-blocking, truth-first): cc05a5c's commit message
+carries the replay note AFTER the 'Co-Authored-By:' trailer line, so the
+trailer is not the final line as the step grammar requires. The commit was
+already pushed when the placement was caught; pushed commits are immutable
+(no amend/force per estate law), so this forward disclosure is the remedy.
+Content is unaffected.
+
+- Host-fence hardening (S-musicbrainz-11, phlix-musicbrainz-012/033/034): both host fences now demand a pinned https authority — no userinfo in any position, port 443 present-or-absent, and a canonically spelled host (charset [a-z0-9._-], alphanumeric edges, no empty labels) — BEFORE any trust-set suffix comparison. The law lives once on HttpClient (isPinnedHttpsAuthority / isCanonicalHostname / hostMatchesTrustedDomain); the transport's isAllowedTarget and the API layer's isSafeCoverArtUrl both compose it, so `evil.com\.coverartarchive.org` (backslash-authority suffix), `x@coverartarchive.org` (userinfo smuggle, previously refused only at the transport), and `musicbrainz.org:25`-style alternate-port dials now refuse identically at both gates, and a shared probe list pins the identical answers.
+
+- refactor: collapsed the plugin's duplicated log-scrub fence into a single
+  shared `Log::logSafe()` helper (src/Log.php) with one `VALUE_MAX_CHARS = 256`
+  cap, replacing the private copies (and twin constants) in `MusicBrainzApi`
+  and `MusicBrainzPlugin` (phlix-musicbrainz-032), and fenced the four
+  formerly-raw exception-message log sites — the cover-art, image and API
+  funnel catches plus the plugin's drainOne enrichment guard — so untrusted
+  transport text can no longer forge log lines or bloat the sink
+  (phlix-musicbrainz-031). Existing scrub-pin tests re-aimed at the helper
+  without weakening, with added cap, single-definition and per-call-site
+  conviction pins.
+
+- Async callback containment + transport-error identity (S-musicbrainz-13, phlix-musicbrainz-051): both legs of the cooperative-wait exchange are now sealed at the completion seam. A throw from any conversion leg of the success callback (budget check, body read, response construction) no longer escapes into the Workerman dispatch context — the exchange completes exactly once on the shared transport-failure shape — and the error callback no longer drops its exception: it classifies and logs the cause identity (exception class + message, every untrusted fragment through the shared Log fence from S-musicbrainz-12, dial target included) on the transport's own diagnostic line, the piece the API layer's generic status===null reading can never carry. First-completion-wins is pinned in both directions (error-then-success and success-then-error dispatch orders), late arrivals on abandoned exchanges stay fully inert logging-leg included, the sink emit is best-effort behind its own guard, and production writes one scrubbed error_log line per event (tests inject the sink seam).
+
+- The blocking HTTP transport now refuses a response that carries more than 64 distinct header names instead of storing them all: the previous unbounded header collection let a hostile endpoint grow a resident-process map without limit; the refusal surfaces in the same shape as any transport failure and no header set is ever silently truncated. [phlix-musicbrainz-035]
+- Inbound JSON is parsed with an explicit 64-level nesting bound on both the MusicBrainz ws/2 and Cover Art Archive legs; deeply nested junk documents are now refused through the existing invalid-JSON paths instead of being parsed to json_decode's 512-level default. [phlix-musicbrainz-036]
+
+- Docblock truth pair (no behavior change): the `getFrontCover` memo paragraph stated the cover-art retention law inverted — the code serves an oversized rendition and does NOT retain it (re-resolution happens when nothing was kept, not on the retained path), now worded to the served-not-retained law (M-MUSICBRAINZ-34). The `configure()` enabled-truth comment credited the settings object with a "(bool) cast" normalization — it uses the strict boolean PARSE (M-MUSICBRAINZ-37: bool, int 0/1 and the legacy 'true'/'false'/'1'/'0' strings take the value they spell, all else falls to the fail-closed default, a cast happens nowhere); the comment now cites the parse law correctly.
+
+- Added: `MusicBrainzApi` gains an injectable monotonic-clock seam — an optional `?callable $clock` constructor parameter (6th, back-compat; null keeps the production `hrtime()`-milliseconds law exactly) — and a public `processStateSnapshot()` observation seam (following the `clearProcessState()` precedent) exposing copies of the process-wide pacing/memo state (reserved slot, backoff level/window, ETag/negative/cover/result memos, tracked byte sums, limiter free tokens) for embedder diagnostics and hermetic tests (phlix-musicbrainz-017/019). Negative-memo laws are now pinned with fake clocks: the one-hour TTL boundary (served strictly inside, re-dialed at and past expiry), the 512-entry FIFO eviction, and the memo-hit bypass that neither pays nor opens a pacing park nor feeds the backoff escalator.
+- Changed: unit tests retire all 18 `ReflectionProperty` surgery sites on the API's private pacing/memo statics (census `grep -rn ReflectionProperty tests/Unit/ | grep -c MusicBrainzApi` is 0), replacing state inspection with the snapshot seam and time manipulation with clock advancement; the wall-clock ceiling flake (the coroutine-context rate-limit test's `assertLessThan(50, $elapsed)` timing tolerance) is replaced by deterministic reserve-before-park pins that also pin the `MIN_RATE_LIMIT_DELAY_MS` 1000 ms ToS floor (phlix-musicbrainz-018). `resultMemoRead`/`resultMemoStore` become instance methods so injected clocks take effect end-to-end. Production pacing, memo and refusal behavior is identical; zero wire changes.
+
+- Fixed: `enrichItem()` no longer declines in silence — both null paths (the `isConfigured()` gate failing, and the host item repository being unwired) now log exactly one warning per latch period, re-armed by `configure()`, with the media-item id scrubbed through `Log::logSafe()` in the context (M-MUSICBRAINZ-40 discipline). This makes the README/plugin.json promise "the plugin declines to enqueue or enrich and logs one warning" literally true on the enrich leg: a reconfigure to a UA that fails the `://` gate, or a carried backlog drained while the plugin is not configured, now speaks once instead of consuming items into nothing (phlix-musicbrainz-010).
+- Changed: `MusicBrainzSettings::isConfigured()` docblock corrected — the gate failing is NOT a silent no-op; the sentence now names all warn-once decline paths (enqueue leg, enrich unconfigured leg, unwired-repository leg) and the `configure()` re-arm, joined to the README/manifest warning law (phlix-musicbrainz-052). No README/plugin.json cell edits were needed — the code now honors the existing promise text as written.
+
+- persist() lost-update guard (phlix-musicbrainz-038): the metadata row is re-read immediately before the single final write and merged section-scoped — the `musicbrainz` namespace stays ours (new result carry-forward-merged over the persisted section as seen in the freshest view), every other `metadata_json` key takes the fresh value — so a host-side scanner/ID3 update landing inside the multi-second enrich leg is no longer silently clobbered by the stale leg-start whole-map write; a row deleted mid-leg falls back to the leg-start map; the guard adds a read only, the leg still performs exactly one DB write
+
+- fix: queue micro-bounds — the queue-full warn path now probes membership
+  through a new O(1) `EnrichmentQueue::contains()` instead of `in_array()`
+  over a full `pendingIds()` snapshot that copied and scanned the whole
+  backlog (up to `maxSize` entries) per rejected event
+  (phlix-musicbrainz-044), and `dequeueDue()` dispatches via an amortized
+  head pointer (unset-and-advance, with a fresh-array reset when the last
+  slot is consumed so the next cycle's keys repopulate from 0) instead of
+  `array_shift()` reindexing the entire backlog per dispatch
+  (phlix-musicbrainz-045). `pendingIds()` remains the deliberate O(n)
+  snapshot for the configure() rebuild carry-over. FIFO, dedup and cap
+  semantics are pinned unchanged, plus token-scanned source pins that
+  convict a regression to either old shape.
+
+- Flaky-test hardening (phlix-musicbrainz-050): HttpClientTest and MusicBrainzUserAgentTest no longer learn a test port by binding `:0`, closing the probe, and asking `php -S` to re-bind the same number — the close→re-bind handoff window is gone. The server child now binds `:0` itself (single, kernel-assigned bind) and the tests read the resulting port from its startup banner via a per-run temp stderr log, cleaned up on teardown.
+
+- chore: drop the phantom `/phpstan.baseline.neon` export-ignore line from `.gitattributes` — the file never existed in this repo (no tracked blob, no baseline parameter in `phpstan.neon`), so the rule was inert and its archive-shipping intent was fiction (phlix-musicbrainz-040).
+
+- Source/test prose currency batch (phlix-musicbrainz-053): comment-only rewording across src — de-doubled "proper" in the API header; removed the doubled "default" in the getArtist `inc` note; rewrote the circular observeRateSignals reset sentence; retired the `?? null ?` shorthand and the unresolvable "item-5c3" landmine reference (now cites the phlix-server BLOCKING_IO_EXCEPTIONS.md registry); single "allowlist" spelling census (src + tests); gave the two objectless "costs" phrasings their object; fixed the inverted "(when asked)" follow-hop parenthetical; disambiguated "curl transport" (protocol handler vs this class's leg); named the real referent in "lets the owner survive"; replaced the "self-harm" metaphors; corrected "user-visible" to "metadata" in the query-builder note; renamed the SPA-projection test to the allowlist spelling. (S-musicbrainz-34)
+
+## 0.4.0 — bumped 2026-07-22 (`1367653`), tagged 2026-10-30 (`64e852c`)
+
+### Fixed
+
+- Review-campaign batch 2026-10-30 (`musicbrainz__docmaint`/`secaudit`/`srphp`):
+  the phantom AcoustID claim is dropped from the composer metadata (`70ea815`);
+  the enforced `://` user-agent gate is documented as the code actually applies
+  it (`c48ae48`); the artist lookup `inc` vocabulary is corrected to plural
+  `genres` (live-probed 400 vs 200) with all three lookup vocabularies pinned
+  [M-MUSICBRAINZ-11] (`4e68ab5`); the API pacing delay is floored at the 1s
+  MusicBrainz ToS law and the per-process pacing scope stated honestly
+  [M-MUSICBRAINZ-10] (`a0a82be`); host metadata is parsed at the enrich
+  boundary and the drain leg guarded (`ff8da1b`); partial enrichment merges
+  over prior sections instead of replacing the whole `musicbrainz` namespace
+  (`ff979c8`).
+- Remote-data and transport hardening: all remote fields are parsed at the
+  boundary with artist life-span mapped to dates and areas to their own keys
+  (`972f2a0`); host-supplied values are confined to escaped Lucene phrases and
+  ISRC is validated before bare field-term use (`62faeee`); cover images are
+  fetched only over https from `*.coverartarchive.org` with curl pinned to
+  HTTP(S) protocols (`11a5122`); the transport returns status + headers and
+  honours 429/503 with exponential backoff, ETag conditional GET, 404 negative
+  memo and cover memo on monotonic pacing (`c7cdc04`); the transport tests are
+  hermetic — real blocking cURL against a local `php -S` fixture
+  (etag/304/file-protocol legs), retiring the httpbin.org dependency
+  (`d12f81b`).
+- Minors batches W-min63…W-min69 (2026-10-30): full artist-credit lists are
+  persisted with shape-honest docblocks (`2e830e5`); the manifest aliases
+  mapping ships, the dead label path is fixed and dead const retired
+  (`2ec2449`); `dispatch.yml` env hardening, `detain/phlix-shared` re-vendor
+  to `^0.52.0`, committed lock truth and `export-ignore` `.gitattributes`
+  (`294db51`); PHPStan level 9 is zero-suppression with honest `@since`,
+  `ext-curl` declared and id-response boundary parsers (`9e1eb8c`); the
+  user-agent is single-sourced, header values are scrubbed, the MBID gate
+  applied, backlog carried across reconfigure and cover-art responses
+  byte-budgeted [M-MUSICBRAINZ-29] (`83ac893`); `onDisable()` tears down the
+  drain timer and the plugin settles on one enabled-truth [M-MUSICBRAINZ-25,
+  M-MUSICBRAINZ-26] (`8815216`); the duration log key carries its unit and the
+  clamp test earns teeth (`64e852c` — the commit the `v0.4.0` tag sits on).
+
+### Changed
+
+- Settings manifest gains per-field tier classifications and the declared
+  version moves to 0.4.0 (`1367653`); the README is rewritten to match the
+  plugin's real lifecycle and configuration surface (`112a091`).
+- CI: code coverage is generated and uploaded to Codacy (`76ca70f`); a
+  cross-repo checksum-update dispatch workflow is added (`7341b40`) and
+  iterated to green (gh CLI invocation `873fb04`, token source settled through
+  `550f6c5`/`88776fc`, payload JSON syntax corrected `5ffe5c0`); the lane
+  migrates to `ubuntu-26.04` ahead of the `ubuntu-latest` rollover (`19ba45a`).
+- Test-coverage campaign: uncovered methods and the `MetadataEnricher` album
+  art fetch gain tests (`c26d661`, `b9a81b8`, `93d0bb8`, `75ff70c`), test
+  files take PSR-12 formatting (`b1db8c3`), and GitHub Actions are pinned to
+  full SHA refs (`0cee797`).
+- Security/dependency posture: `squizlabs/php_codesniffer` bumps to 4.0.4 for
+  CVE-2026-67434 (`64adf35`); `require-dev` dependencies join the composer
+  audit (S246, `efc40cf`); the S440 audit-gate guard test is ported from the
+  sample-theme family (`5332989`); dependency security updates (`de2746f`);
+  caliber doc-refresh sync (`442db0f`).
+
+## 0.3.0 — 2026-07-20 (untagged; bumped by `f47baa8`; shipped in tagged 0.4.0)
+
+### Fixed
+
+- Wave-1 plugin repair (`fc71084`): the plugin subscribes to the per-item
+  `phlix.library.item.added` event instead of `LibraryScanCompleted`, whose
+  aggregate-count shape carried no item IDs (the old handler raised a
+  TypeError); enrichment results actually persist via the host
+  `ItemRepository::update()` into `metadata_json.musicbrainz` (cover-art
+  base64 reduced to a presence marker); enrichment is deferred and throttled —
+  the handler only enqueues into the new `EnrichmentQueue`, which enforces the
+  >=1s MusicBrainz 1 req/s spacing with a lazily-armed `Workerman\Timer`
+  draining one item per interval; HTTP de-blocks to the cooperative
+  workerman/http-client path in the worker (cURL stays the CLI/test fallback);
+  `onEnable()` becomes a cheap wire step (resolve services, zero HTTP/DB),
+  safe across all workers at boot; the dead `fetch_acoustid` no-op (setting +
+  API method + result field) is dropped.
+- The settings documentation stops advertising behaviour the code does not
+  implement (`f47baa8`).
+
+## 0.2.1 — 2026-07-13 (untagged; bumped by `720488e`)
+
+### Fixed
+
+- Manifest event aliases corrected to match `subscribedEvents()` (`720488e`);
+  the Swoole coroutine-channel init in `MusicBrainzApi` is guarded so tests do
+  not fatal outside a coroutine (`186037b`); the stale phpstan baseline is
+  regenerated (its nullsafe-logger entries no longer exist) (`f06c791`); the
+  deprecated `curl_close()` no-op is removed for PHP 8.5 (`a460e40`); the
+  `isConfigured()` gate checks `://` instead of `@` — the default user-agent
+  carries a URL but no `@` symbol (`e262372`).
+
+### Changed
+
+- SV-4.5: static per-host concurrency limiting in `MusicBrainzApi` via a
+  Swoole Channel semaphore (`MAX_CONCURRENT_PER_HOST = 2`), falling back to
+  per-instance rate limiting outside a coroutine context (`6bfc227`); composer
+  lock churn (`74581e5`); `detain/phlix-shared` requirement moves to
+  `^0.21.0` (`224094f`).
+
+## 0.2.0 — 2026-07-10 (annotated tag `v0.2.0`, `ed37ee5`)
+
+### Added
+
+- `ConfigurableInterface` support with enriched per-setting help text (#3,
+  `ed37ee5`).
+
+### Fixed
+
+- Manifest `type` corrected to `metadata-provider` — the previous invalid
+  `metadata` failed the catalog install schema validation (`3ae0622`);
+  `MusicBrainzApi::applyRateLimiting()` int cast with unit tests (`ec0975b`).
+
+### Changed
+
+- Static-analysis and CI posture from the 2026-07-10 audit: `phpstan.neon`
+  with baseline and an updated CI workflow (#1, `a1f4666`); over-long lines
+  wrapped to satisfy PSR-12 phpcs, making CI green (#2, `7526dba`); the
+  `detain/phlix-shared` constraint set to `^0.17.0` (`3fcf5dd`).
+
+## 0.1.0 — 2026-07-09 (lightweight tag `v0.1.0`, `dc5e736`)
+
+### Added
+
+- Initial release (P7-S2): MusicBrainz metadata enrichment for the music
+  library. The plugin skeleton ships as `MusicBrainzPlugin` (lifecycle +
+  settings), `MusicBrainzApi` (entity lookups and search), `MetadataEnricher`
+  with `MetadataEnrichmentResult`, `MusicBrainzSettings`, and `HttpClient`
+  behind `HttpClientInterface`; plus the `plugin.json` metadata-provider
+  manifest, README, LICENSE, PHPUnit configuration, the CI test workflow and
+  the first unit tests (`dc5e736`, 17 files / +1,749 lines).
