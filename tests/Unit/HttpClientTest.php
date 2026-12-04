@@ -160,6 +160,37 @@ final class HttpClientTest extends TestCase
         $this->assertArrayHasKey('content-type', $result->headers);
     }
 
+    /**
+     * phlix-musicbrainz-035: the blocking leg's header collection is bounded
+     * at the boundary. A reply carrying more distinct header names than the
+     * cap admits is REFUSED whole (transport-failure shape) rather than
+     * silently truncated, and the stored set never grows past the cap.
+     */
+    public function testHeaderFloodBelowCapIsDeliveredAndAboveCapIsRefused(): void
+    {
+        $cap = (new \ReflectionClass(HttpClient::class))->getConstant('MAX_RESPONSE_HEADERS');
+        $this->assertIsInt($cap);
+        $this->assertSame(64, $cap, 'Header-set boundary cap drifted (phlix-musicbrainz-035).');
+
+        $client = new HttpClient(10, null, null, true);
+
+        // Below the cap: every distinct name is retained and the exchange
+        // behaves exactly like any normal reply (nothing is dropped).
+        $ok = $client->get(self::endpoint('/headers/flood/40'));
+        $this->assertSame(200, $ok->status);
+        $this->assertSame('flood-body', $ok->body);
+        $this->assertSame('"flood"', $ok->etag());
+        $this->assertGreaterThanOrEqual(41, count($ok->headers));
+        $this->assertLessThanOrEqual($cap, count($ok->headers));
+
+        // Above the cap: refusal, nothing retained. The API layer sees the
+        // same shape it already handles for a dead transport.
+        $flooded = $client->get(self::endpoint('/headers/flood/2000'));
+        $this->assertNull($flooded->status);
+        $this->assertNull($flooded->body);
+        $this->assertSame([], $flooded->headers);
+    }
+
     public function testGetReturnsNullOn404(): void
     {
         $client = new HttpClient(10, null, null, true);

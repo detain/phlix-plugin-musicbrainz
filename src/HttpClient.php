@@ -204,6 +204,24 @@ final class HttpClient implements HttpClientInterface
     private const MAX_REDIRECT_HOPS = 3;
 
     /**
+     * [phlix-musicbrainz-035] Count bound on the blocking leg's header
+     * collection. The HEADERFUNCTION used to store every distinct lowercased
+     * name without limit, so a hostile endpoint could push thousands of
+     * distinct header lines into the resident process. Real MusicBrainz /
+     * Cover Art Archive / archive.org replies carry well under 20 names, so
+     * 64 is generous headroom that only pathological exchanges can reach.
+     * Overflow REFUSES the whole exchange (transport-failure shape) rather
+     * than silently truncating: a dropped retry-after, etag or location
+     * would degrade the pacing and conditional-get laws to theater, and the
+     * API layer consumes names beyond the async leg's fixed four (the
+     * transport surfaces content-type to callers, pinned by
+     * HttpClientTest::testGetWithHeaders), so a whitelist would be a
+     * behavior break while a count cap is not. The async leg needs no
+     * equivalent bound — it already extracts a fixed four names.
+     */
+    private const MAX_RESPONSE_HEADERS = 64;
+
+    /**
      * Resolve a Location against the current URL: absolute, protocol-relative
      * or path-absolute. Anything else (path-relative, unparseable) is null.
      */
@@ -734,6 +752,10 @@ final class HttpClient implements HttpClientInterface
 
         /** @var array<string, string> $responseHeaders */
         $responseHeaders = [];
+        // [phlix-musicbrainz-035] Set when the exchange tried to carry more
+        // distinct header names than the boundary cap admits; checked after
+        // the transfer, where it refuses the response outright.
+        $headerOverflow = false;
         // A blank User-Agent would violate the MusicBrainz etiquette contract
         // AND curl_setopt_array's non-empty-string option shape; the
         // single-source identity below keeps the request legal
@@ -773,11 +795,27 @@ final class HttpClient implements HttpClientInterface
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_HTTPHEADER => $this->buildHeaders($headers),
             CURLOPT_USERAGENT => $userAgent,
-            CURLOPT_HEADERFUNCTION => static function ($handle, string $header) use (&$responseHeaders): int {
+            CURLOPT_HEADERFUNCTION => static function (
+                $handle,
+                string $header
+            ) use (
+                &$responseHeaders,
+                &$headerOverflow
+            ): int {
                 $line = trim($header);
                 if ($line !== '' && str_contains($line, ':')) {
                     [$name, $value] = explode(':', $line, 2);
-                    $responseHeaders[strtolower(trim($name))] = trim($value);
+                    $lower = strtolower(trim($name));
+                    // [phlix-musicbrainz-035] Boundary cap on inbound volume:
+                    // a repeated name still overwrites in place (bounded by
+                    // the name set), but a NEW name past the cap marks the
+                    // exchange refused instead of growing the resident map.
+                    $known = array_key_exists($lower, $responseHeaders);
+                    if ($known || count($responseHeaders) < self::MAX_RESPONSE_HEADERS) {
+                        $responseHeaders[$lower] = trim($value);
+                    } else {
+                        $headerOverflow = true;
+                    }
                 }
 
                 return strlen($header);
@@ -816,6 +854,15 @@ final class HttpClient implements HttpClientInterface
 
         if ($tooLarge) {
             return HttpResponse::contentTooLarge();
+        }
+
+        if ($headerOverflow) {
+            // [phlix-musicbrainz-035] An endpoint that tried to carry more
+            // distinct header names than the boundary cap admits is refused
+            // whole, in the transport-failure shape: a silently truncated
+            // header set could drop retry-after, etag or location and turn
+            // the pacing and conditional-get laws into theater.
+            return HttpResponse::failure();
         }
 
         if ($maxResponseBytes > 0) {

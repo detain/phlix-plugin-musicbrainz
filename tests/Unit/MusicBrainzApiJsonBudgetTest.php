@@ -147,6 +147,19 @@ final class MusicBrainzApiJsonBudgetTest extends TestCase
         ));
     }
 
+    /**
+     * @param list<array{level: string, message: string, context: array<string, mixed>}> $records
+     *
+     * @return list<array{level: string, message: string, context: array<string, mixed>}>
+     */
+    private static function invalidJson(array $records): array
+    {
+        return array_values(array_filter(
+            $records,
+            static fn (array $r): bool => $r['level'] === 'warning' && str_contains($r['message'], 'invalid JSON')
+        ));
+    }
+
     public function testEveryJsonLegRequestsTheByteBudget(): void
     {
         $logger = $this->recordingLogger();
@@ -231,6 +244,69 @@ final class MusicBrainzApiJsonBudgetTest extends TestCase
         $this->assertIsArray($artist);
         $this->assertSame(self::MBID, $artist['id']);
         $this->assertSame([], self::oversized($logger->records));
+    }
+
+    /**
+     * phlix-musicbrainz-036: inbound JSON is decoded with an EXPLICIT
+     * nesting bound (64), not the 512-level default. A past-cap document is
+     * refused through the existing invalid-JSON paths — the exact refusal
+     * shape the byte budget leaves for over-sized bodies.
+     */
+    public function testDeeplyNestedJsonIsRefusedAtTheExplicitDepthCap(): void
+    {
+        $cap = (new \ReflectionClass(MusicBrainzApi::class))->getConstant('JSON_MAX_DEPTH');
+        $this->assertSame(64, $cap, 'JSON depth cap drifted (phlix-musicbrainz-036).');
+
+        $logger = $this->recordingLogger();
+        // 65 levels: the object plus 64 array levels — one past the cap.
+        $deep = '{"id":"' . self::MBID . '","nested":' . str_repeat('[', 64) . '1' . str_repeat(']', 64) . '}';
+        $h = $this->harness(static fn (int $n, string $url): HttpResponse => HttpResponse::fromBody($deep), $logger);
+
+        $this->assertNull($h->api->getArtist(self::MBID), 'A past-cap document must be refused, not decoded.');
+        $this->assertSame([], $h->api->searchArtists('Nirvana'));
+
+        $refusals = self::invalidJson($logger->records);
+        $this->assertCount(2, $refusals, 'Each refused get() exchange leaves exactly one invalid-JSON line.');
+        $this->assertSame([], self::oversized($logger->records), 'The refusal is by depth, not by size.');
+    }
+
+    /**
+     * phlix-musicbrainz-036 boundary accept: PHP admits documents whose open
+     * frame count is STRICTLY below max_depth (63 frames decode at the 64
+     * cap, 64 refuse — measured on this parser), so a real payload nesting
+     * to the acceptance boundary is still served: the bound refuses
+     * pathological junk, not the MusicBrainz data model.
+     */
+    public function testJsonAtTheDepthBoundaryIsStillServed(): void
+    {
+        $logger = $this->recordingLogger();
+        $edge = '{"id":"' . self::MBID . '","nested":' . str_repeat('[', 62) . '1' . str_repeat(']', 62) . '}';
+        $h = $this->harness(static fn (int $n, string $url): HttpResponse => HttpResponse::fromBody($edge), $logger);
+
+        $artist = $h->api->getArtist(self::MBID);
+        $this->assertIsArray($artist);
+        $this->assertSame(self::MBID, $artist['id']);
+        $this->assertSame([], self::invalidJson($logger->records));
+    }
+
+    /**
+     * phlix-musicbrainz-036 on the cover-art leg: the depth-bound decode
+     * feeds getCoverArt's existing silent-refusal path — refused (null),
+     * with no log line, honoring that leg's own logging law.
+     */
+    public function testDeepCoverArtJsonIsRefusedSilentlyByItsOwnLeg(): void
+    {
+        $logger = $this->recordingLogger();
+        $deep = '{"images":' . str_repeat('[', 64) . '1' . str_repeat(']', 64) . '}';
+        $h = $this->harness(static fn (int $n, string $url): HttpResponse => HttpResponse::fromBody($deep), $logger);
+
+        $this->assertNull($h->api->getCoverArt(self::MBID), 'A past-cap cover-art document is refused.');
+        $this->assertSame([], self::oversized($logger->records));
+        $this->assertSame(
+            [],
+            self::invalidJson($logger->records),
+            'The cover-art leg keeps its silent-refusal logging law.'
+        );
     }
 
     /**

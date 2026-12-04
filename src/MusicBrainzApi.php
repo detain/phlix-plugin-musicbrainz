@@ -62,6 +62,19 @@ final class MusicBrainzApi
     private const MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024;
 
     /**
+     * [phlix-musicbrainz-036] Explicit nesting bound on inbound JSON. The
+     * default json_decode depth is 512; no real MusicBrainz ws/2 or Cover
+     * Art Archive payload nests anywhere near 64 levels, so an explicit
+     * bound turns a deeply-nested junk document into a decode refusal
+     * (null, caught by the existing invalid-JSON paths) instead of letting
+     * the parser walk thousands of frames and hand back an unbounded tree.
+     * Measured on this parser, PHP admits documents whose open-frame count
+     * is strictly below max_depth, so 64 bounds acceptance at 63 frames —
+     * still orders of magnitude above any real payload shape.
+     */
+    private const JSON_MAX_DEPTH = 64;
+
+    /**
      * Maximum Location hops fetchImage() will walk for one cover image.
      * Matches the transport's previous auto-follow budget (3) so legit CAA
      * chains keep working while a cycling/unbounded chain is refused at a
@@ -955,7 +968,7 @@ final class MusicBrainzApi
                 return null;
             }
 
-            $data = json_decode($response->body, true);
+            $data = json_decode($response->body, true, self::JSON_MAX_DEPTH);
             if (!is_array($data)) {
                 return null;
             }
@@ -1529,7 +1542,7 @@ final class MusicBrainzApi
                 return [];
             }
 
-            $data = json_decode($response->body, true);
+            $data = json_decode($response->body, true, self::JSON_MAX_DEPTH);
             if (!is_array($data)) {
                 $this->logger->warning('MusicBrainz: invalid JSON response', [
                     'path' => $path,

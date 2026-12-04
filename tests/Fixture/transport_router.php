@@ -9,6 +9,8 @@
  *
  *   /get          -> JSON {url, args} (query echo)
  *   /headers      -> JSON {headers}   (request-header echo, HTTP_* scan)
+ *   /headers/flood/N -> 200 'flood-body' with N DISTINCT X-Flood-<i> response
+ *                  headers plus ETag '"flood"' (inbound header-cap leg, 035)
  *   /status/NNN   -> HTTP status NNN with a body the client must discard
  *   /delay/S      -> sleep S seconds, then 200 'slow' (client-timeout leg)
  *   /etag         -> ETag '"v1"'; If-None-Match: '"v1"' -> 304, no body
@@ -54,6 +56,20 @@ if ($path === '/headers') {
 
     header('Content-Type: application/json');
     echo json_encode(['headers' => $requestHeaders]);
+    return;
+}
+
+// [phlix-musicbrainz-035] Header-flood leg: reply with N DISTINCT header
+// lines (a hostile endpoint emulation) plus a recognizable ETag, so the
+// boundary cap and its refusal shape are exercisable over a real socket.
+if (preg_match('#^/headers/flood/(\d+)$#', $path, $matches) === 1) {
+    $count = min((int)$matches[1], 10000);
+    for ($i = 0; $i < $count; $i++) {
+        header('X-Flood-' . $i . ': v', false);
+    }
+
+    header('ETag: "flood"');
+    echo 'flood-body';
     return;
 }
 
