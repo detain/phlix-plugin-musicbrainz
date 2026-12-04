@@ -1,7 +1,12 @@
 <?php
 
 /**
- * MBS-10 / MBS-21: the two silent drops now warn exactly once.
+ * MBS-10 / MBS-21 / phlix-musicbrainz-010: every decline path warns exactly
+ * once per latch period — the enqueue-path isConfigured() decline, the
+ * queue-cap refusal, and (S-20) both enrichItem() declines: unconfigured and
+ * unwired repository. phlix-musicbrainz-052: the README/plugin.json promise
+ * "declines to enqueue or enrich and logs one warning" is literally true,
+ * pinned here on the enrich legs; configure() re-arms all decline latches.
  *
  * @license MIT
  */
@@ -23,11 +28,14 @@ final class MusicBrainzPluginSilenceWarningTest extends TestCase
         return new class extends AbstractLogger {
             /** @var list<string> */
             public array $warnings = [];
+            /** @var list<array<string, mixed>> */
+            public array $warningContexts = [];
 
             public function log($level, string|\Stringable $message, array $context = []): void
             {
                 if ($level === 'warning') {
                     $this->warnings[] = (string) $message;
+                    $this->warningContexts[] = $context;
                 }
             }
         };
@@ -90,5 +98,86 @@ final class MusicBrainzPluginSilenceWarningTest extends TestCase
 
         $plugin->onMediaItemAdded($this->event('c'));
         $this->assertCount(1, $log->warnings);
+    }
+
+    public function testUnconfiguredEnrichDeclineWarnsOnce(): void
+    {
+        $log = $this->recorder();
+        $plugin = new MusicBrainzPlugin(null, $log);
+        $plugin->configure(['enabled' => true, 'user_agent' => 'no-contact']);
+
+        $this->assertNull($plugin->enrichItem('a'));
+        $this->assertNull($plugin->enrichItem('b'));
+        $this->assertNull($plugin->enrichItem('c'));
+
+        $this->assertCount(1, $log->warnings, 'enrich leg of the gate warns exactly once');
+        $this->assertStringContainsString('not configured', $log->warnings[0]);
+    }
+
+    public function testUnwiredRepositoryDeclineWarnsOnce(): void
+    {
+        $log = $this->recorder();
+        $plugin = new MusicBrainzPlugin(null, $log);
+        $plugin->configure(['enabled' => true, 'user_agent' => 'T/1.0 (https://example.com/c)']);
+
+        $this->assertNull($plugin->enrichItem('a'));
+        $this->assertNull($plugin->enrichItem('b'));
+        $this->assertNull($plugin->enrichItem('c'));
+
+        $this->assertCount(1, $log->warnings, 'unwired-repository decline warns exactly once');
+        $this->assertStringContainsString('item repository is not wired', $log->warnings[0]);
+    }
+
+    public function testEnrichDeclineLatchesResetByConfigure(): void
+    {
+        $log = $this->recorder();
+        $plugin = new MusicBrainzPlugin(null, $log);
+        $badUa = ['enabled' => true, 'user_agent' => 'no-contact'];
+        $plugin->configure($badUa);
+
+        $plugin->enrichItem('a');
+        $plugin->enrichItem('b');
+        $this->assertCount(1, $log->warnings);
+
+        // Re-configuration re-arms the enrich latch: the next decline speaks
+        // again (and again exactly once for the new period).
+        $plugin->configure($badUa);
+        $plugin->enrichItem('c');
+        $plugin->enrichItem('d');
+        $this->assertCount(2, $log->warnings);
+
+        // Same law on the unwired-repository leg.
+        $log2 = $this->recorder();
+        $plugin2 = new MusicBrainzPlugin(null, $log2);
+        $goodUa = ['enabled' => true, 'user_agent' => 'T/1.0 (https://example.com/c)'];
+        $plugin2->configure($goodUa);
+
+        $plugin2->enrichItem('a');
+        $plugin2->enrichItem('b');
+        $this->assertCount(1, $log2->warnings);
+
+        $plugin2->configure($goodUa);
+        $plugin2->enrichItem('c');
+        $plugin2->enrichItem('d');
+        $this->assertCount(2, $log2->warnings, 'configure() re-arms the unwired latch too');
+    }
+
+    public function testEnrichDeclineWarningCarriesScrubbedItemId(): void
+    {
+        $log = $this->recorder();
+        $plugin = new MusicBrainzPlugin(null, $log);
+        $plugin->configure(['enabled' => true, 'user_agent' => 'no-contact']);
+
+        // A hostile id must not forge log lines (M-MUSICBRAINZ-40 discipline
+        // — the new lines run the id through Log::logSafe like every other
+        // dynamic value that reaches the logger).
+        $plugin->enrichItem("x\nFORGED second line");
+
+        $this->assertCount(1, $log->warnings);
+        $this->assertSame(
+            'xFORGED second line',
+            $log->warningContexts[0]['media_item_id'],
+            'newline control char stripped from the context id'
+        );
     }
 }

@@ -101,6 +101,18 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     private bool $queueFullWarned = false;
     /** MBS-21: one-time warning latch for the isConfigured() decline. */
     private bool $declineWarned = false;
+    /**
+     * phlix-musicbrainz-010: one-time warning latch for the enrich leg of
+     * the isConfigured() decline (same latch period as $declineWarned,
+     * separate one-shot so each decline path speaks exactly once).
+     */
+    private bool $enrichDeclineWarned = false;
+    /**
+     * phlix-musicbrainz-010: one-time warning latch for the unwired item
+     * repository decline in enrichItem() — the second silent null path the
+     * README/manifest "logs one warning" promise must hold on.
+     */
+    private bool $enrichUnwiredWarned = false;
 
     /**
      * @param MusicBrainzSettings|null $settings Initial settings (loaded from DB on enable)
@@ -160,8 +172,11 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         // dead while the admin UI showed it enabled.
         $this->enabled = $this->settings->enabled;
         // A fresh configuration may fix (or re-break) the gate: re-arm the
-        // one-time decline warning so the operator hears about the new state.
+        // one-time decline warnings (enqueue leg, enrich leg, and the
+        // unwired-repository leg) so the operator hears about the new state.
         $this->declineWarned = false;
+        $this->enrichDeclineWarned = false;
+        $this->enrichUnwiredWarned = false;
 
         // M-MUSICBRAINZ-25: a settings save rebuilds the throttle/spacing,
         // but the pending backlog is USER work — dropping it meant every
@@ -407,10 +422,40 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     public function enrichItem(string $itemId): ?MetadataEnrichmentResult
     {
         if (!$this->isConfigured()) {
+            // phlix-musicbrainz-010: the README/plugin.json promise —
+            // "declines to enqueue or enrich and logs one warning" — covers
+            // this leg too. A reconfigure to a failing UA, or a carried
+            // backlog drained while disabled, consumed items into silence
+            // while the enqueue-path latch never fired. Same latch
+            // discipline: exactly one warning per configure() period.
+            if (!$this->enrichDeclineWarned) {
+                $this->enrichDeclineWarned = true;
+                $this->logger->warning(
+                    'MusicBrainz: enrichment declined; plugin is not configured '
+                    . '(needs enabled and a user_agent containing a contact URL). '
+                    . 'Further declines are not logged.',
+                    ['media_item_id' => Log::logSafe($itemId)]
+                );
+            }
+
             return null;
         }
 
         if ($this->itemRepository === null) {
+            // phlix-musicbrainz-010: the second silent decline — without the
+            // host item repository no item can be read or persisted, and the
+            // null return used to vanish without a log line. One warning per
+            // configure() period, same latch discipline as the other declines.
+            if (!$this->enrichUnwiredWarned) {
+                $this->enrichUnwiredWarned = true;
+                $this->logger->warning(
+                    'MusicBrainz: enrichment declined; the host item repository is '
+                    . 'not wired, so no item can be read or persisted. '
+                    . 'Further declines are not logged.',
+                    ['media_item_id' => Log::logSafe($itemId)]
+                );
+            }
+
             return null;
         }
 

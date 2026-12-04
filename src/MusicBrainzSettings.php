@@ -261,8 +261,13 @@ final class MusicBrainzSettings
      * refused unless the UA carries a URL (the `://` substring) so
      * MusicBrainz can always reach the operator. An email-only UA — the
      * shape MusicBrainz's own older etiquette examples suggest — FAILS this
-     * gate and leaves the plugin a silent no-op; see README "Settings" for
-     * the operator-facing statement of this law.
+     * gate. The decline is NOT silent (phlix-musicbrainz-010/-052): both
+     * decline paths — enqueue in {@see MusicBrainzPlugin::onMediaItemAdded()}
+     * and enrich in {@see MusicBrainzPlugin::enrichItem()} (which also warns
+     * once on the unwired-repository leg) — each log exactly one warning per
+     * latch period, re-armed by configure(). That is the law README
+     * "Settings" and the plugin.json manifest state as "declines to enqueue
+     * or enrich and logs one warning".
      *
      * @return bool
      */
