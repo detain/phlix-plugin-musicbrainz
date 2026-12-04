@@ -348,4 +348,127 @@ final class MusicBrainzApiUncoveredTest extends TestCase
 
         $this->assertSame([100, 1, 1], $recorder->limits);
     }
+
+    /**
+     * [S-musicbrainz-04] / phlix-musicbrainz-003 permit leg: the SV-4.5
+     * per-host limiter permit must bound only the live exchange — never a
+     * pacing park. Driven inside a coroutine venue, the second call's park
+     * is observed while the limiter channel still holds ALL
+     * MAX_CONCURRENT_PER_HOST tokens (the old order acquired the permit
+     * first and parked inside it, stranding one token across every park and
+     * reddening this exact probe).
+     *
+     * Dual venue: real ext-swoole drives Swoole\Coroutine\run(); benches
+     * without it (CI test.yml installs no swoole) borrow the bootstrap
+     * CoroutineVenueDouble's cid counter plus a guarded presence-only alias
+     * for the channel, whose stats()['queue_num'] mirrors real token
+     * semantics. Both benches run the identical timeline.
+     */
+    public function testLimiterPermitIsNeverHeldAcrossPacingPark(): void
+    {
+        $events = [];
+        $record = static function (string $event) use (&$events): void {
+            $events[] = $event;
+        };
+
+        $client = new class ($record) implements HttpClientInterface {
+            /** @var \Closure(string):void */
+            private $record;
+
+            /** @param \Closure(string):void $record */
+            public function __construct(\Closure $record)
+            {
+                $this->record = $record;
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                ($this->record)('dial');
+
+                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
+            }
+        };
+
+        $sleeper = static function (int $ms) use ($record): void {
+            $record('park');
+            $channel = (new \ReflectionProperty(MusicBrainzApi::class, 'limiterChannel'))->getValue(null);
+            $record('tokens:' . ($channel === null ? 'null' : (string) $channel->stats()['queue_num']));
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 1100, null, $sleeper);
+
+        $flow = static function () use ($api): void {
+            // No-op seam never advances time: call two always owes call
+            // one's full reserved park.
+            $api->searchArtists('one');
+            $api->searchArtists('two');
+        };
+
+        if (extension_loaded('swoole')) {
+            \Swoole\Coroutine\run($flow);
+        } else {
+            if (!class_exists(\Swoole\Coroutine\Channel::class)) {
+                class_alias(MusicBrainzLimiterChannelDouble::class, \Swoole\Coroutine\Channel::class);
+            }
+
+            \Swoole\Coroutine::$cid = 1;
+            try {
+                $flow();
+            } finally {
+                \Swoole\Coroutine::$cid = -1;
+            }
+        }
+
+        $this->assertSame(
+            ['dial', 'park', 'tokens:2', 'dial'],
+            $events,
+            'The park must happen with all limiter tokens free, then the permit acquired, then the exchange dialed.'
+        );
+    }
+}
+
+/**
+ * Presence-only double for Swoole\Coroutine\Channel, aliased over the real
+ * class name ONLY on benches without ext-swoole by the [S-musicbrainz-04]
+ * permit-order pin. Mirrors the real channel's token semantics (push grants,
+ * pop consumes, stats()['queue_num'] reports free tokens) without a
+ * scheduler; the pin never empties the channel, so the blocking legs of the
+ * real API are deliberately not modeled.
+ */
+final class MusicBrainzLimiterChannelDouble
+{
+    private int $tokens = 0;
+
+    public function __construct(private int $capacity = 1)
+    {
+    }
+
+    public function push($data, ?float $timeout = -1): bool
+    {
+        $this->tokens++;
+
+        return true;
+    }
+
+    /**
+     * @return mixed
+     */
+    public function pop(?float $timeout = -1)
+    {
+        if ($this->tokens > 0) {
+            $this->tokens--;
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * @return array{consumer_num: int, producer_num: int, queue_num: int}
+     */
+    public function stats(): array
+    {
+        return ['consumer_num' => 0, 'producer_num' => 0, 'queue_num' => $this->tokens];
+    }
 }

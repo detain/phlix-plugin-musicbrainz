@@ -143,6 +143,15 @@ final class MusicBrainzApi
     private $sleeper;
 
     /**
+     * phlix-musicbrainz-003: true when no test seam replaced the sleeper,
+     * i.e. the production sleeper would raw-usleep a multi-second park
+     * outside a coroutine and freeze the whole worker. The refuse guard in
+     * applyRateLimiting() binds on this so seam-driven pins (which own their
+     * sleeper and harm no wall clock) keep observing parks.
+     */
+    private bool $usesBlockingDefaultSleeper;
+
+    /**
      * Process-wide monotonic millisecond stamp of the next pacing slot to
      * award (MBS-1): reserved atomically before any sleep yields.
      */
@@ -224,6 +233,7 @@ final class MusicBrainzApi
         $this->logger = $logger ?? new NullLogger();
         // Seam used only by tests that must observe a backoff park without
         // burning wall-clock seconds; production always sleeps for real.
+        $this->usesBlockingDefaultSleeper = $sleeper === null;
         $this->sleeper = $sleeper ?? static function (int $ms): void {
             if (self::inCoroutineContext()) {
                 \Swoole\Coroutine::sleep((float)$ms / 1000);
@@ -362,13 +372,18 @@ final class MusicBrainzApi
         array $query = [],
         array $options = []
     ): HttpResponse {
+        // [S-musicbrainz-04] / phlix-musicbrainz-003: pace (and park) BEFORE
+        // taking a limiter permit. The SV-4.5 permit must bound only the
+        // live exchange — holding one across a pacing/backoff sleep strands
+        // the other per-host slot and lets parked callers throttle each
+        // other. A refused non-coroutine multi-second park throws here,
+        // before any permit exists, so no slot can leak.
+        $this->applyRateLimiting();
+
         // SV-4.5: Acquire slot from static per-host limiter before making request
         $this->acquireLimiterSlot();
 
         try {
-            // Apply per-instance rate limiting + process-wide backoff window
-            $this->applyRateLimiting();
-
             $response = $this->httpClient->get($url, $headers, $query, $options);
 
             // M-MUSICBRAINZ-38: a null status IS the shipped transports'
@@ -1237,6 +1252,14 @@ final class MusicBrainzApi
      * double the pacing nor skip it. Blocking sleep in non-coroutine context,
      * yield in Swoole coroutine context; the seam constructor parameter lets
      * tests observe a park without burning seconds.
+     *
+     * phlix-musicbrainz-003: a serial non-coroutine caller's pacing park can
+     * never exceed one rateLimitDelay (each caller waits its own slot to
+     * completion before issuing the next request), so any longer wait under
+     * the production sleeper is an open backoff/Retry-After window — exactly
+     * the multi-second worker freeze this finding names. Those exchanges are
+     * REFUSED (fail fast into the collapse law's empty result) instead of
+     * raw-uslept, and a refused attempt consumes no slot reservation.
      */
     private function applyRateLimiting(): void
     {
@@ -1252,8 +1275,26 @@ final class MusicBrainzApi
             $slot = self::$backoffUntilHrMs;
         }
 
-        self::$nextSlotHrMs = $slot + $this->rateLimitDelay;
         $waitMs = $slot - $now;
+
+        // [S-musicbrainz-04]: refuse a park beyond slot-normal pacing rather
+        // than freezing the worker with raw usleep outside a coroutine. The
+        // check is keyed on the production sleeper, so test-owned seams keep
+        // observing parks; it runs before the reservation advance, so a
+        // refused exchange defers rather than consumes a slot.
+        if (
+            $waitMs > $this->rateLimitDelay
+            && $this->usesBlockingDefaultSleeper
+            && !self::inCoroutineContext()
+        ) {
+            throw new \RuntimeException(sprintf(
+                'MusicBrainz: backoff park of %dms refused outside coroutine context;'
+                . ' window stays open, caller should retry later',
+                $waitMs
+            ));
+        }
+
+        self::$nextSlotHrMs = $slot + $this->rateLimitDelay;
 
         if ($waitMs > 0) {
             ($this->sleeper)($waitMs);

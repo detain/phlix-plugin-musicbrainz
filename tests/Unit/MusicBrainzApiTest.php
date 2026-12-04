@@ -16,6 +16,7 @@ use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
 use Phlix\Plugin\MusicBrainz\MusicBrainzSettings;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
+use Psr\Log\LoggerInterface;
 
 final class MusicBrainzApiTest extends TestCase
 {
@@ -454,6 +455,163 @@ final class MusicBrainzApiTest extends TestCase
         $api->searchArtists('one');
         $api->searchArtists('two');
         $this->assertSame([], $waits, 'A negative is an explicit disable too, not a wrap-around into a huge interval.');
+    }
+
+    /**
+     * PSR-3 sink capturing every record verbatim (level, message, context).
+     */
+    private function refusalRecordingLogger(): LoggerInterface
+    {
+        return new class () implements LoggerInterface {
+            /** @var list<array{level: string, message: string, context: array<string, mixed>}> */
+            public array $records = [];
+
+            public function emergency($message, array $context = []): void
+            {
+                $this->log('emergency', $message, $context);
+            }
+
+            public function alert($message, array $context = []): void
+            {
+                $this->log('alert', $message, $context);
+            }
+
+            public function critical($message, array $context = []): void
+            {
+                $this->log('critical', $message, $context);
+            }
+
+            public function error($message, array $context = []): void
+            {
+                $this->log('error', $message, $context);
+            }
+
+            public function warning($message, array $context = []): void
+            {
+                $this->log('warning', $message, $context);
+            }
+
+            public function notice($message, array $context = []): void
+            {
+                $this->log('notice', $message, $context);
+            }
+
+            public function info($message, array $context = []): void
+            {
+                $this->log('info', $message, $context);
+            }
+
+            public function debug($message, array $context = []): void
+            {
+                $this->log('debug', $message, $context);
+            }
+
+            public function log($level, $message, array $context = []): void
+            {
+                $this->records[] = ['level' => (string)$level, 'message' => (string)$message, 'context' => $context];
+            }
+        };
+    }
+
+    /**
+     * [S-musicbrainz-04] / phlix-musicbrainz-003 refusal leg: with the
+     * PRODUCTION sleeper outside a coroutine, a park beyond slot-normal
+     * pacing (here: an open backoff/Retry-After window under a pacing-
+     * disabled delay 0) must be REFUSED, never raw-uslept — the old code
+     * froze the caller for ~500ms before dialing. The refusal collapses
+     * into the documented empty result (M-MUSICBRAINZ-04 law) with exactly
+     * one warning naming it, never reaches the transport, and consumes no
+     * pacing reservation; once the window clears the next exchange runs.
+     */
+    public function testMultiSecondBackoffParkIsRefusedNotSleptOutsideCoroutine(): void
+    {
+        $client = new class implements HttpClientInterface {
+            public int $dialed = 0;
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->dialed++;
+
+                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
+            }
+        };
+
+        $logger = $this->refusalRecordingLogger();
+        // No seam => production blocking sleeper; delay 0 keeps any wait
+        // beyond slot-normal attributable to the injected window alone.
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0, $logger);
+
+        $window = new \ReflectionProperty(MusicBrainzApi::class, 'backoffUntilHrMs');
+        $reservation = new \ReflectionProperty(MusicBrainzApi::class, 'nextSlotHrMs');
+        $window->setValue(null, (int) (hrtime(true) / 1000000) + 500);
+
+        $start = hrtime(true);
+        $result = $api->searchArtists('x');
+        $elapsedMs = (hrtime(true) - $start) / 1000000;
+
+        $this->assertSame([], $result, 'A refused park collapses to the documented empty result.');
+        $this->assertSame(0, $client->dialed, 'The refusal must fire before the transport.');
+        $this->assertLessThan(
+            100,
+            $elapsedMs,
+            'The ~500ms window must NOT have been slept (the phlix-musicbrainz-003 freeze).'
+        );
+        $this->assertNull(
+            $reservation->getValue(null),
+            'A refused exchange must not consume a pacing reservation — it defers.'
+        );
+
+        $warnings = array_values(array_filter(
+            $logger->records,
+            static fn (array $r): bool => $r['level'] === 'warning'
+        ));
+        $this->assertCount(1, $warnings, 'Exactly one warning on the refused exchange.');
+        $this->assertSame('MusicBrainz: API request failed', $warnings[0]['message']);
+        $this->assertStringContainsString('refused', (string) $warnings[0]['context']['error']);
+
+        // Deferral, not death: clearing the window lets the next exchange
+        // run and the reservation advance for the request that actually ran.
+        $window->setValue(null, null);
+        $api->searchArtists('y');
+        $this->assertSame(1, $client->dialed);
+        $this->assertNotNull($reservation->getValue(null));
+    }
+
+    /**
+     * [S-musicbrainz-04] exemption leg: the refuse guard is keyed on the
+     * production blocking sleeper, not on the raw wait length. A test-owned
+     * seam still RECEIVES the multi-second park outside a coroutine (the
+     * seam harms no wall clock) — exactly what keeps the M-MUSICBRAINZ-08
+     * StatusFlow observation pins alive on the serial bench. If the guard
+     * ever binds on seams too, this pin reddens.
+     */
+    public function testSeamOwnedSleeperStillReceivesBackoffParksOutsideCoroutine(): void
+    {
+        $waits = [];
+        $client = new class implements HttpClientInterface {
+            public int $dialed = 0;
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->dialed++;
+
+                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
+            }
+        };
+        $sleeper = static function (int $ms) use (&$waits): void {
+            $waits[] = $ms;
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0, null, $sleeper);
+
+        $window = new \ReflectionProperty(MusicBrainzApi::class, 'backoffUntilHrMs');
+        $window->setValue(null, (int) (hrtime(true) / 1000000) + 500);
+
+        $api->searchArtists('x');
+
+        $this->assertCount(1, $waits);
+        $this->assertGreaterThanOrEqual(450, $waits[0], 'The seam still observes the window park.');
+        $this->assertSame(1, $client->dialed, 'Seam-owned parks are honored, never refused.');
     }
 }
 
