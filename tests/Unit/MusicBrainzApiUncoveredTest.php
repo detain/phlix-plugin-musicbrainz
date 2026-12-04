@@ -265,7 +265,7 @@ final class MusicBrainzApiUncoveredTest extends TestCase
      * [S-musicbrainz-19] the pacing law of $nextSlotHrMs, told without any
      * wall-clock ceiling: every exchange reserves the slot AFTER it
      * (slot + delay), so the following call's park equals the reservation's
-     * remaining depth — exactly 100ms, then 200ms with the seam sleeper
+     * remaining depth — exactly 1000ms, then 2000ms with the seam sleeper
      * freezing time — and a call arriving at/after the reserved slot pays
      * nothing. The old version of this pin measured usleep() drift
      * (<50ms / >=90ms); the clock seam makes the same law assertable as
