@@ -21,8 +21,9 @@ use Phlix\Plugin\MusicBrainz\HttpClient;
 use RuntimeException;
 
 /**
- * HttpClient falls back to blocking cURL outside a Workerman runtime
- * (PHPUnit included); these tests drive that transport over a real socket.
+ * The venue gate of [phlix-musicbrainz-001] keeps a plain CLI/PHPUnit bench
+ * on the blocking cURL transport; these tests drive that transport over a
+ * real socket.
  */
 final class HttpClientTest extends TestCase
 {

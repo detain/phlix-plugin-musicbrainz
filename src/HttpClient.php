@@ -15,18 +15,33 @@ namespace Phlix\Plugin\MusicBrainz;
  * HTTP client for MusicBrainz / Cover Art Archive requests.
  *
  * In the resident Workerman/Webman worker the plugin runs inside, blocking
- * cURL would stall the entire event loop. So when the host's
- * `Workerman\Http\Client` is available (it is, in the server process that
- * loads this plugin) requests use the canonical non-blocking cooperative-wait
- * pattern documented in phlix-server/CLAUDE.md — the request is dispatched
- * async and the caller yields to the event loop until the callback fires.
+ * cURL would stall the entire event loop, so requests aim at the canonical
+ * non-blocking cooperative-wait pattern documented in phlix-server/CLAUDE.md
+ * — the request is dispatched async and the caller waits until a callback
+ * fires. But the mere presence of `Workerman\Http\Client` cannot decide that
+ * leg [phlix-musicbrainz-001]: the host composer hard-requires workerman, so
+ * the class is ALWAYS loaded in a server process, while the cooperative wait
+ * only completes on venues whose runtime hooks the sleep tick, and https
+ * exchanges stall after the TLS handshake outright under the
+ * `Workerman\Events\Swoole` adapter (the estate event-loop TLS law — host
+ * idiom phlix-server src/Common/Http/EventLoopTls.php, in-plugin precedent
+ * OMDb's own gate, registered posture phlix-server
+ * docs/dev/BLOCKING_IO_EXCEPTIONS.md). Selection is therefore venue-gated by
+ * {@see self::selectsAsyncTransport()}: the async leg runs only where the
+ * wait can actually wake it; https under the Swoole loop reroutes to the
+ * bounded blocking cURL fallback (a stall of at most the request timeout on
+ * one worker — the registered accepted posture — beating a request that can
+ * never complete); and venues that cannot drive the library at all (plain
+ * CLI, PHPUnit) take the blocking fallback too. The async leg still buffers
+ * one whole response before its size budget fires — the self-admitted
+ * residual documented on {@see self::getAsync()} [phlix-musicbrainz-030].
  *
- * Outside a Workerman runtime (plain CLI, PHPUnit) that class is absent, so a
- * blocking cURL fallback is used. API-layer tests inject their own
- * {@see HttpClientInterface} mock; {@see \Phlix\Tests\Unit\Plugin\MusicBrainz\HttpClientTest}
- * additionally drives the blocking cURL fallback for real over a local
- * `php -S` fixture server (tests/Fixture/transport_router.php) — the suite
- * never dials an external host.
+ * API-layer tests inject their own {@see HttpClientInterface} mock;
+ * {@see \Phlix\Tests\Unit\Plugin\MusicBrainz\HttpClientTest} drives the
+ * blocking cURL fallback for real over a local `php -S` fixture server
+ * (tests/Fixture/transport_router.php), and {@see \Phlix\Tests\Unit\Plugin\MusicBrainz\HttpClientAsyncWaitTest}
+ * drives the async leg through its test seams plus the venue gate itself —
+ * the suite never dials an external host.
  *
  * Trust fence (MBS-2): get() gates every dialed URL for both transports —
  * https, no userinfo, service hosts only — and follows redirects itself,
@@ -130,7 +145,7 @@ final class HttpClient implements HttpClientInterface
         }
 
         $follow = self::followsRedirects($options);
-        $async = $this->asyncSeamInjected || class_exists(\Workerman\Http\Client::class);
+        $async = $this->selectsAsyncTransport($url);
         $hops = 0;
 
         while (true) {
@@ -189,6 +204,97 @@ final class HttpClient implements HttpClientInterface
         }
 
         return null;
+    }
+
+    /**
+     * Event-loop adapter class name that the estate TLS stall is pinned to.
+     * A plain string [M-OMDB-13 law]: the class is never loaded here, and no
+     * workerman dependency enters this plugin's composer graph.
+     */
+    private const SWOOLE_EVENT_LOOP_CLASS = 'Workerman\Events\Swoole';
+
+    /**
+     * Which transport leg get() takes [phlix-musicbrainz-001].
+     *
+     * The async leg is selected only when it can actually deliver, or when a
+     * test forces it through the factory seam. The host hard-requires
+     * workerman/http-client, so class existence alone was always true inside
+     * a server process — and the old unqualified selection then burned the
+     * cooperative wait's full timeout+1s on venues whose sleep tick never
+     * yields to the loop, never reaching the blocking fallback.
+     */
+    private function selectsAsyncTransport(string $url): bool
+    {
+        if ($this->asyncSeamInjected) {
+            // Test-only door (M-MUSICBRAINZ-35): the seam exists to drive the
+            // cooperative leg on a bare CI bench; the scripted transport
+            // resolves synchronously, so the venue law is moot there.
+            return true;
+        }
+
+        return class_exists(\Workerman\Http\Client::class)
+            && $this->cooperativeWaitCompletes($url);
+    }
+
+    /**
+     * Whether the cooperative wait can wake on the current venue: it spins on
+     * {@see self::$asyncWaitSleeper} (usleep), which only yields to the event
+     * loop when the runtime hooks sleep — the coroutine-carrying Swoole venue
+     * (the wait path's own comment below states the same contract) — and not
+     * at all for https exchanges under that adapter, which die in the TLS
+     * handshake stall and reroute to the bounded blocking leg.
+     */
+    private function cooperativeWaitCompletes(string $url): bool
+    {
+        return self::inCoroutineContext()
+            && self::eventLoopClass() === self::SWOOLE_EVENT_LOOP_CLASS
+            && !$this->requiresBlockingCurl($url);
+    }
+
+    /**
+     * In-plugin restatement of the host idiom
+     * {@see \Phlix\Common\Http\EventLoopTls::requiresBlockingCurl()} (host
+     * source is a READ-ONLY reference for plugins): an https target under the
+     * Swoole event-loop adapter must take blocking cURL — client-side TLS
+     * stalls after the handshake there (estate event-loop TLS law, [PG-194];
+     * registered bounded-stall posture). Detection stays a string compare —
+     * the class is never loaded and ext-swoole is never required [M-OMDB-13].
+     */
+    private function requiresBlockingCurl(string $url): bool
+    {
+        if (stripos($url, 'https://') !== 0) {
+            return false;
+        }
+
+        return self::eventLoopClass() === self::SWOOLE_EVENT_LOOP_CLASS;
+    }
+
+    /**
+     * The resident worker's event-loop adapter, as a normalised string — or
+     * '' when no Workerman runtime is present (bare CLI, PHPUnit). A leading
+     * backslash (`\Workerman\Events\Swoole`) names the same class; strip it so
+     * the comparison cannot be silently bypassed.
+     */
+    private static function eventLoopClass(): string
+    {
+        if (!class_exists(\Workerman\Worker::class)) {
+            return '';
+        }
+
+        return ltrim((string) \Workerman\Worker::$eventLoopClass, '\\');
+    }
+
+    /**
+     * Whether the caller executes inside a live Swoole coroutine — the only
+     * venue whose runtime hooks the wait spin's usleep. Mirrors the check
+     * phlix-server centralizes as `Phlix\Common\Runtime\WorkerContext::inCoroutine()`;
+     * this plugin does not depend on phlix-server, so it stays local (same
+     * idiom as {@see MusicBrainzApi::inCoroutineContext()}, guarded for the
+     * extension being absent).
+     */
+    private static function inCoroutineContext(): bool
+    {
+        return class_exists(\Swoole\Coroutine::class) && \Swoole\Coroutine::getCid() > 0;
     }
 
     /**
@@ -285,13 +391,15 @@ final class HttpClient implements HttpClientInterface
             },
         ]);
 
-        // Cooperative wait (M-MUSICBRAINZ-35) — yields to the event loop
-        // (usleep is hooked under the Swoole runtime) so other worker tasks
-        // keep making progress. The deadline is ABSOLUTE on the monotonic
-        // clock the API layer's pacing already uses: counting iterations at
-        // a nominal 1 ms made the real wait a function of sleep/wakeup
-        // latency — it could run far longer than timeout + 1s in a busy
-        // worker (or return early where usleep returns instantly).
+        // Cooperative wait (M-MUSICBRAINZ-35) — the venue gate in
+        // {@see self::selectsAsyncTransport()} guarantees this spin only
+        // ever runs where the sleep is runtime-hooked (Swoole-loop coroutine)
+        // or under the scripted test seam, so it yields to the event loop and
+        // other worker tasks keep making progress. The deadline is ABSOLUTE
+        // on the monotonic clock the API layer's pacing already uses:
+        // counting iterations at a nominal 1 ms made the real wait a function
+        // of sleep/wakeup latency — it could run far longer than timeout + 1s
+        // in a busy worker (or return early where usleep returns instantly).
         $deadlineNs = hrtime(true) + ($this->timeout + 1) * 1000000000;
         while ($state['done'] === false && hrtime(true) < $deadlineNs) {
             ($this->asyncWaitSleeper)(1000);

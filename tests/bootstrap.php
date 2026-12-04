@@ -98,3 +98,63 @@ if (!class_exists(\Phlix\Media\Library\MediaItem::class)) {
 
     class_alias(MediaItemStubForMusicBrainz::class, \Phlix\Media\Library\MediaItem::class);
 }
+
+/**
+ * Runtime venue double for the resident Workerman worker handle.
+ *
+ * src/HttpClient.php string-compares `Workerman\Worker::$eventLoopClass`
+ * behind a class_exists() guard (phlix-musicbrainz-001 transport gate); the
+ * real class ships in the phlix-server process, not in this plugin's
+ * composer graph. This guarded alias lets the selection tests set the venue
+ * on a bare bench exactly like the host tests do. Never transports anything
+ * — it is the runtime twin of the analysis-only tests/Stub/WorkermanWorker.php.
+ */
+if (!class_exists(\Workerman\Worker::class)) {
+    class VenueWorkerStub
+    {
+        /** @var string|null */
+        public static $eventLoopClass = null;
+    }
+
+    class_alias(VenueWorkerStub::class, \Workerman\Worker::class);
+}
+
+/**
+ * Inert presence-double for the resident Workerman HTTP client.
+ *
+ * With this alias present, `class_exists(Workerman\Http\Client)` no longer
+ * short-circuits the venue gate on the bench: selection of the async leg is
+ * proven to ride the gate, never the accident of an absent class (the old
+ * pre-[phlix-musicbrainz-001] bug shape). The double carries NO request()
+ * method, so a venue-gate regression that let the real-client path be built
+ * end-to-end on the bench fatals loudly in the test that tripped it. Every
+ * existing async test injects its own scripted factory, so this class is
+ * never constructed there.
+ */
+if (!class_exists(\Workerman\Http\Client::class)) {
+    class ResidentHttpClientDouble
+    {
+    }
+
+    class_alias(ResidentHttpClientDouble::class, \Workerman\Http\Client::class);
+}
+
+/**
+ * Faux-coroutine venue double for ext-swoole, only when the extension is
+ * absent (CI benches). On hosts where Swoole is loaded the real class wins
+ * the race and the selection tests drive a real \Swoole\Coroutine\run()
+ * context instead of this counter.
+ */
+if (!class_exists(\Swoole\Coroutine::class)) {
+    final class CoroutineVenueDouble
+    {
+        public static int $cid = -1;
+
+        public static function getCid(): int
+        {
+            return self::$cid;
+        }
+    }
+
+    class_alias(CoroutineVenueDouble::class, \Swoole\Coroutine::class);
+}

@@ -3,14 +3,18 @@
 /**
  * Async cooperative-wait leg tests — hermetic.
  *
- * src/HttpClient.php takes the non-blocking path only when the host supplies
- * Workerman\Http\Client (class_exists). This repo's vendor does NOT bundle
- * workerman, so the async leg was previously source-correct but never
- * exercised at runtime. Two test-only constructor seams — the same doctrine
- * as {@see MusicBrainzApi::$sleeper} — let these cases drive the real
- * getAsync flow: the fence shape it hands the library, the deadline math,
- * and post-abandonment callback inertness. Production call sites pass
- * nothing and get the real client plus a real usleep; nothing here dials an
+ * src/HttpClient.php takes the non-blocking path only when the venue gate of
+ * [phlix-musicbrainz-001] admits it: a resident Workerman\Http\Client AND a
+ * coroutine-carrying context on the one event loop whose runtime hooks make
+ * the wait spin pump — and never for https on that loop, whose TLS reads
+ * stall after the handshake (the estate event-loop TLS law the host
+ * centralises in EventLoopTls and OMDb restates in-plugin). The bootstrap
+ * installs guarded presence-doubles, so class_exists alone can never drive
+ * selection on a bench. The two test-only constructor seams — the same
+ * doctrine as {@see MusicBrainzApi::$sleeper} — let these cases drive the
+ * real getAsync flow: the fence shape it hands the library, the deadline
+ * math, and post-abandonment callback inertness; the venue-selection tests
+ * at the foot of this file pin the gate itself. Nothing here dials an
  * external host.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
@@ -26,8 +30,8 @@ use Phlix\Plugin\MusicBrainz\HttpClient;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
 
 /**
- * Drives HttpClient::getAsync() — the leg a bare-CI runtime never selects —
- * through injected transport and sleeper seams.
+ * Drives HttpClient::getAsync() — the leg the venue gate keeps off bare
+ * benches — through injected transport and sleeper seams.
  */
 final class HttpClientAsyncWaitTest extends TestCase
 {
@@ -423,12 +427,211 @@ final class HttpClientAsyncWaitTest extends TestCase
 
     public function testBlockingLegAppliesTheSameFenceWithoutDialing(): void
     {
-        // No Workerman runtime here, so default construction is the blocking
-        // transport. Fixture posture is OFF: loopback/off-list never dial.
+        // The venue gate keeps a bare bench on the blocking transport
+        // (phlix-musicbrainz-001), so default construction is cURL here.
+        // Fixture posture is OFF: loopback/off-list never dial.
         $client = new HttpClient(1);
         foreach (['http://127.0.0.1:9/x', 'https://evil.example/', 'http://musicbrainz.org/x', 'file:///etc/passwd'] as $url) {
             $result = $client->get($url);
             $this->assertNull($result->status, "Blocking leg must refuse: {$url}");
         }
+    }
+
+    /**
+     * [phlix-musicbrainz-001] venue-selection probes: the gate below is the
+     * whole of the fix. tests/bootstrap.php installs a guarded presence
+     * double for Workerman\Http\Client, so class_exists no longer
+     * short-circuits selection on any bench — every verdict here is driven by
+     * loop class and coroutine venue, never by the accident of an absent
+     * class (the anti-vacuity tripwire the old bug hid behind).
+     */
+    private function selectsAsyncTransport(HttpClient $client, string $url): bool
+    {
+        $method = new \ReflectionMethod(HttpClient::class, 'selectsAsyncTransport');
+
+        return (bool) $method->invoke($client, $url);
+    }
+
+    private function requiresBlockingCurl(HttpClient $client, string $url): bool
+    {
+        $method = new \ReflectionMethod(HttpClient::class, 'requiresBlockingCurl');
+
+        return (bool) $method->invoke($client, $url);
+    }
+
+    /**
+     * @param callable(): mixed $fn
+     */
+    private function withEventLoop(?string $loopClass, callable $fn): mixed
+    {
+        $original = \Workerman\Worker::$eventLoopClass;
+        \Workerman\Worker::$eventLoopClass = $loopClass;
+
+        try {
+            return $fn();
+        } finally {
+            \Workerman\Worker::$eventLoopClass = $original;
+        }
+    }
+
+    /**
+     * Run $fn inside a coroutine-carrying venue: a real nested Swoole
+     * coroutine when the extension is loaded (entry contexts can carry
+     * getCid() === 0, so create() one level in), or the bootstrap counter
+     * double on extension-absent benches. Only values cross back out — every
+     * assertion stays in the test body.
+     *
+     * @param callable(): mixed $fn
+     */
+    private function inCoroutineVenue(callable $fn): mixed
+    {
+        if (extension_loaded('swoole')) {
+            $result = null;
+            \Swoole\Coroutine\run(static function () use ($fn, &$result): void {
+                \Swoole\Coroutine::create(static function () use ($fn, &$result): void {
+                    $result = $fn();
+                });
+            });
+
+            return $result;
+        }
+
+        \Swoole\Coroutine::$cid = 1;
+
+        try {
+            return $fn();
+        } finally {
+            \Swoole\Coroutine::$cid = -1;
+        }
+    }
+
+    /**
+     * Acceptance (a): Swoole loop + https is the exact production shape (the
+     * fence admits only https), and the TLS stall law forces the bounded
+     * blocking cURL leg — outside AND inside a coroutine.
+     */
+    public function testSwooleVenueWithHttpsSelectsBlockingCurl(): void
+    {
+        $client = new HttpClient(1);
+        $https = 'https://musicbrainz.org/ws/2/recording/1';
+
+        $bareBench = $this->withEventLoop(
+            'Workerman\Events\Swoole',
+            fn (): array => [
+                $this->requiresBlockingCurl($client, $https),
+                $this->requiresBlockingCurl($client, 'http://127.0.0.1:9/x'),
+                $this->selectsAsyncTransport($client, $https),
+            ]
+        );
+        $this->assertSame([true, false, false], $bareBench);
+
+        $inCoroutine = $this->withEventLoop(
+            'Workerman\Events\Swoole',
+            fn (): bool => $this->inCoroutineVenue(fn (): bool => $this->selectsAsyncTransport($client, $https))
+        );
+        $this->assertFalse($inCoroutine, 'the TLS arm keeps https off the async leg even in the admissible loop class');
+    }
+
+    /**
+     * Acceptance (b): cooperative wait is admissible only inside a coroutine
+     * AND on the loop class whose hooks pump the wait spin — and only for
+     * URLs the TLS arm clears.
+     */
+    public function testCooperativeWaitRequiresCoroutineAndSupportingLoop(): void
+    {
+        $client = new HttpClient(1, allowLoopbackHttp: true);
+        $cleartext = 'http://127.0.0.1:9/x';
+
+        $outsideCoroutine = $this->withEventLoop(
+            'Workerman\Events\Swoole',
+            fn (): bool => $this->selectsAsyncTransport($client, $cleartext)
+        );
+        $this->assertFalse($outsideCoroutine, 'a bare worker callback cannot pump the wait spin');
+
+        $unclaimedLoop = $this->withEventLoop(
+            null,
+            fn (): bool => $this->inCoroutineVenue(fn (): bool => $this->selectsAsyncTransport($client, $cleartext))
+        );
+        $this->assertFalse($unclaimedLoop, 'an unclaimed loop class never hooks the sleep');
+
+        $selectLoop = $this->withEventLoop(
+            'Workerman\Events\Select',
+            fn (): bool => $this->inCoroutineVenue(fn (): bool => $this->selectsAsyncTransport($client, $cleartext))
+        );
+        $this->assertFalse($selectLoop, 'plain Select leaves the spin raw — the loop never pumps');
+
+        $swooleCleartext = $this->withEventLoop(
+            'Workerman\Events\Swoole',
+            fn (): bool => $this->inCoroutineVenue(fn (): bool => $this->selectsAsyncTransport($client, $cleartext))
+        );
+        $this->assertTrue($swooleCleartext, 'the one admissible venue: coroutine + hooked loop + TLS-cleared URL');
+
+        $mbHttps = 'https://musicbrainz.org/ws/2/recording/1';
+        $swooleHttps = $this->withEventLoop(
+            'Workerman\Events\Swoole',
+            fn (): bool => $this->inCoroutineVenue(fn (): bool => $this->selectsAsyncTransport($client, $mbHttps))
+        );
+        $this->assertFalse($swooleHttps, 'the estate TLS arm reroutes https to bounded blocking cURL');
+
+        $seam = new HttpClient(1, static fn (array $config): object => new \stdClass());
+        $this->assertTrue(
+            $this->selectsAsyncTransport($seam, $mbHttps),
+            'the scripted seam is a test-only door (M-MUSICBRAINZ-35) on a bare bench'
+        );
+    }
+
+    /**
+     * Acceptance (c): a plain CLI/PHPUnit bench selects blocking for every
+     * URL shape even with the resident-client presence double installed.
+     */
+    public function testPlainCliVenueSelectsBlockingCurl(): void
+    {
+        $client = new HttpClient(1, allowLoopbackHttp: true);
+
+        $nullLoop = $this->withEventLoop(
+            null,
+            fn (): array => [
+                $this->selectsAsyncTransport($client, 'https://musicbrainz.org/ws/2/recording/1'),
+                $this->selectsAsyncTransport($client, 'http://127.0.0.1:9/x'),
+            ]
+        );
+        $this->assertSame([false, false], $nullLoop, 'unclaimed loop on a bare bench holds every dispatch to cURL');
+
+        $fiberLoop = $this->withEventLoop(
+            'Workerman\Events\Fiber',
+            fn (): bool => $this->selectsAsyncTransport($client, 'http://127.0.0.1:9/x')
+        );
+        $this->assertFalse($fiberLoop, 'the Fiber adapter hooks Timer::sleep, not this spin\'s raw usleep');
+    }
+
+    /**
+     * The admissible venue does not merely SELECT the async leg — it dials
+     * it. The resident-client double carries no request() method, so a real
+     * trip through getAsync on the production object path surfaces as an
+     * Error naming that call: the only shape proving the leg reached the
+     * library at all.
+     */
+    public function testAdmissibleVenueActuallyDialsTheAsyncLeg(): void
+    {
+        $message = $this->withEventLoop(
+            'Workerman\Events\Swoole',
+            fn (): string => $this->inCoroutineVenue(function (): string {
+                $client = new HttpClient(1, allowLoopbackHttp: true);
+
+                try {
+                    $response = $client->get('http://127.0.0.1:9/x');
+
+                    return 'no-dial:' . ($response->status ?? 'refused');
+                } catch (\Error $error) {
+                    return $error->getMessage();
+                }
+            })
+        );
+
+        $this->assertStringContainsString(
+            'request',
+            $message,
+            'the admissible venue must reach the library call'
+        );
     }
 }

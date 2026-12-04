@@ -13,4 +13,8 @@ parameters:
         - tests/Stub/PhlixMediaItem.php
         - tests/Stub/PhlixItemRepository.php
         - tests/Stub/WorkermanHttpClient.php
+        # Venue read for the phlix-musicbrainz-001 transport gate: the plugin
+        # string-compares Workerman\Worker::$eventLoopClass behind a
+        # class_exists() guard; same verbatim-shape stub law.
+        - tests/Stub/WorkermanWorker.php
     treatPhpDocTypesAsCertain: false
