@@ -138,6 +138,33 @@ final class MusicBrainzApi
      */
     private const COVER_MEMO_NULL_TTL_MS = self::NEGATIVE_TTL_MS;
 
+    /**
+     * phlix-musicbrainz-005 [S-musicbrainz-10]: bounded MBID→result memo.
+     *
+     * The ETag memo makes a rescan header-cheap but never PACING-cheap —
+     * requestCached still reserves a 1 req/s slot for every conditional GET,
+     * so a metadata rescan re-walked the whole search→release→artist chain
+     * and re-paid each slot. This layer sits ABOVE requestCached and answers
+     * the keyed entity lookups (getArtist/getRelease/getRecording) and the
+     * cover-art listing outright within a bounded window. Successful verdicts
+     * ONLY: a null collapse is miss-or-failure (M-MUSICBRAINZ-04) and must
+     * never fossilize into a verdict — genuine absences stay owned by the
+     * TTL-bounded negative memo at the request layer. Bounds mirror the ETag
+     * law's style (count FIFO + per-entry + aggregate byte ceilings); the
+     * staleness window matches the negative memo's re-probe cadence, which
+     * is the estate's accepted age for "this entity is stable".
+     */
+    private const RESULT_MEMO_SIZE = 256;
+
+    /** @var int Byte ceiling for one retained entity verdict (serialize form) */
+    private const RESULT_MEMO_MAX_ENTRY_BYTES = 256 * 1024;
+
+    /** @var int Aggregate byte ceiling for the whole result memo */
+    private const RESULT_MEMO_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+
+    /** @var int How long a retained verdict stays fresh (ms) */
+    private const RESULT_MEMO_TTL_MS = self::NEGATIVE_TTL_MS;
+
     private HttpClientInterface $httpClient;
     private string $userAgent;
     private int $rateLimitDelay;
@@ -201,6 +228,20 @@ final class MusicBrainzApi
     private static array $coverMemo = [];
 
     /**
+     * Process-wide MBID→result memo (phlix-musicbrainz-005): lookup key
+     * (kind|mbid|vocabulary) => verdict entry. 'bytes' is the retained
+     * serialized size so the aggregate sum stays exact; 'expiresAtHrMs' is
+     * always set — this memo re-arms against its TTL, it never pins a
+     * verdict for the life of the worker.
+     *
+     * @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}>
+     */
+    private static array $resultMemo = [];
+
+    /** @var int Sum of entry bytes currently held in $resultMemo */
+    private static int $resultMemoBytes = 0;
+
+    /**
      * Static per-host request limiter using Swoole Channel semaphore.
      * Prevents overwhelming MusicBrainz with concurrent requests.
      * Uses static to share across all instances in the process.
@@ -256,9 +297,10 @@ final class MusicBrainzApi
     /**
      * Reset all process-wide pacing/cache state.
      *
-     * The backoff window, ETag memo, negative memo and cover memo are static
-     * on purpose (per-IP signal, per-process budget — matching how a resident
-     * worker shares one MusicBrainz identity across plugin instances). Tests
+     * The backoff window, ETag memo, negative memo, cover memo and result
+     * memo are static on purpose (per-IP signal, per-process budget —
+     * matching how a resident worker shares one MusicBrainz identity across
+     * plugin instances). Tests
      * — and any embedder needing a clean slate after a config change — call
      * this to drop inherited state.
      */
@@ -271,6 +313,8 @@ final class MusicBrainzApi
         self::$etagStoreBytes = 0;
         self::$negativeCache = [];
         self::$coverMemo = [];
+        self::$resultMemo = [];
+        self::$resultMemoBytes = 0;
     }
 
     /**
@@ -569,6 +613,71 @@ final class MusicBrainzApi
     }
 
     /**
+     * Read one MBID→result memo entry, dropping it when stale
+     * (phlix-musicbrainz-005).
+     *
+     * @return array<array-key, mixed>|null
+     */
+    private static function resultMemoRead(string $key): ?array
+    {
+        $entry = self::$resultMemo[$key] ?? null;
+        if ($entry === null) {
+            return null;
+        }
+
+        if ($entry['expiresAtHrMs'] <= self::monotonicMs()) {
+            self::resultMemoForget($key);
+
+            return null;
+        }
+
+        return $entry['value'];
+    }
+
+    /**
+     * Retain a SUCCESSFUL entity verdict under the ETag-style bounds: the
+     * per-entry byte ceiling is tested BEFORE any eviction so an oversized
+     * value is served-not-retained and never evicts healthy entries
+     * (M-MUSICBRAINZ-33 discipline), then the store is FIFO-drained until
+     * the prospective entry fits the count and aggregate byte bounds
+     * (phlix-musicbrainz-005).
+     *
+     * @param array<array-key, mixed> $value
+     */
+    private static function resultMemoStore(string $key, array $value): void
+    {
+        $bytes = strlen(serialize($value));
+        if ($bytes > self::RESULT_MEMO_MAX_ENTRY_BYTES) {
+            return;
+        }
+
+        self::resultMemoForget($key);
+        while (
+            self::$resultMemo !== []
+            && (count(self::$resultMemo) >= self::RESULT_MEMO_SIZE
+                || self::$resultMemoBytes + $bytes > self::RESULT_MEMO_MAX_TOTAL_BYTES)
+        ) {
+            self::resultMemoForget((string)array_key_first(self::$resultMemo));
+        }
+
+        self::$resultMemo[$key] = [
+            'value' => $value,
+            'bytes' => $bytes,
+            'expiresAtHrMs' => self::monotonicMs() + self::RESULT_MEMO_TTL_MS,
+        ];
+        self::$resultMemoBytes += $bytes;
+    }
+
+    /** Drop one result-memo entry, keeping the aggregate byte sum exact. */
+    private static function resultMemoForget(string $key): void
+    {
+        if (isset(self::$resultMemo[$key])) {
+            self::$resultMemoBytes -= self::$resultMemo[$key]['bytes'];
+            unset(self::$resultMemo[$key]);
+        }
+    }
+
+    /**
      * Feed the exchange into the process-wide exponential backoff.
      *
      * A 429/503 raises the escalation level (bounded), and the caller-facing
@@ -685,7 +794,9 @@ final class MusicBrainzApi
      * rejects `genre` (singular) with HTTP 400 "genre is not a valid inc
      * parameter for the artist resource." — the plural `genres` is the only
      * spelling that answers, and the singular default silently zeroed every
-     * default artist lookup (M-MUSICBRAINZ-11).
+     * default artist lookup (M-MUSICBRAINZ-11). A successful verdict is
+     * retained by the bounded result memo (phlix-musicbrainz-005); a null
+     * verdict is never stored and re-pays the lookup.
      */
     public function getArtist(string $mbid, array $inc = ['aliases', 'tags', 'genres']): ?array
     {
@@ -693,12 +804,24 @@ final class MusicBrainzApi
             return null;
         }
 
+        $memoKey = 'artist|' . $mbid . '|' . implode('+', $inc);
+        $memo = self::resultMemoRead($memoKey);
+        if ($memo !== null) {
+            return $memo;
+        }
+
         $response = $this->get("/artist/{$mbid}", [
             'fmt' => 'json',
             'inc' => implode('+', $inc),
         ]);
 
-        return self::hasEntityId($response) ? $response : null;
+        if (!self::hasEntityId($response)) {
+            return null;
+        }
+
+        self::resultMemoStore($memoKey, $response);
+
+        return $response;
     }
 
     /**
@@ -714,7 +837,8 @@ final class MusicBrainzApi
      * bodies burning the JSON byte budget and churning the shared response
      * memo for nobody. The default is now the base lookup, and an empty
      * include vocabulary ships no `inc` key at all; callers that genuinely
-     * want the extras pass them explicitly.
+     * want the extras pass them explicitly. The result memo keys the FINAL
+     * leg set, so a different vocabulary is a different verdict (S-09 law).
      *
      * @param string $mbid MusicBrainz release ID
      * @param array<string> $inc Additional includes (recordings, artist-rels, etc.)
@@ -722,7 +846,9 @@ final class MusicBrainzApi
      * @return array<array-key, mixed>|null Release details, or null when the
      *   release does not exist OR the lookup failed (non-2xx, invalid JSON,
      *   transport error) — indistinguishable at this boundary
-     *   (M-MUSICBRAINZ-04); transport/JSON failures are logged.
+     *   (M-MUSICBRAINZ-04); transport/JSON failures are logged. A successful
+     *   verdict is retained by the bounded result memo (phlix-musicbrainz-005);
+     *   a null verdict is never stored and re-pays the lookup.
      */
     public function getRelease(string $mbid, array $inc = []): ?array
     {
@@ -736,9 +862,21 @@ final class MusicBrainzApi
             $query['inc'] = $vocabulary;
         }
 
+        $memoKey = 'release|' . $mbid . '|' . $vocabulary;
+        $memo = self::resultMemoRead($memoKey);
+        if ($memo !== null) {
+            return $memo;
+        }
+
         $response = $this->get("/release/{$mbid}", $query);
 
-        return self::hasEntityId($response) ? $response : null;
+        if (!self::hasEntityId($response)) {
+            return null;
+        }
+
+        self::resultMemoStore($memoKey, $response);
+
+        return $response;
     }
 
     /**
@@ -750,7 +888,9 @@ final class MusicBrainzApi
      * @return array<array-key, mixed>|null Recording details, or null when the
      *   recording does not exist OR the lookup failed (non-2xx, invalid
      *   JSON, transport error) — indistinguishable at this boundary
-     *   (M-MUSICBRAINZ-04); transport/JSON failures are logged.
+     *   (M-MUSICBRAINZ-04); transport/JSON failures are logged. A successful
+     *   verdict is retained by the bounded result memo (phlix-musicbrainz-005);
+     *   a null verdict is never stored and re-pays the lookup.
      */
     public function getRecording(string $mbid, array $inc = ['artist-rels', 'releases']): ?array
     {
@@ -758,12 +898,24 @@ final class MusicBrainzApi
             return null;
         }
 
+        $memoKey = 'recording|' . $mbid . '|' . implode('+', $inc);
+        $memo = self::resultMemoRead($memoKey);
+        if ($memo !== null) {
+            return $memo;
+        }
+
         $response = $this->get("/recording/{$mbid}", [
             'fmt' => 'json',
             'inc' => implode('+', $inc),
         ]);
 
-        return self::hasEntityId($response) ? $response : null;
+        if (!self::hasEntityId($response)) {
+            return null;
+        }
+
+        self::resultMemoStore($memoKey, $response);
+
+        return $response;
     }
 
     /**
@@ -774,12 +926,23 @@ final class MusicBrainzApi
      * @return list<array<array-key, mixed>>|null List of images, or null
      *   when the release has no art OR the fetch failed (non-2xx, invalid
      *   JSON, transport error) — indistinguishable at this boundary
-     *   (M-MUSICBRAINZ-04); only transport errors are logged here.
+     *   (M-MUSICBRAINZ-04); only transport errors are logged here. A
+     *   NON-EMPTY listing is retained by the bounded result memo
+     *   (phlix-musicbrainz-005); an empty or failed verdict is never stored
+     *   — genuine absences ride the request-layer negative memo instead.
      */
     public function getCoverArt(string $releaseMbid): ?array
     {
         if (!$this->acceptMbid('cover-art-release', $releaseMbid)) {
             return null;
+        }
+
+        $memoKey = 'cover-art|' . $releaseMbid;
+        $memo = self::resultMemoRead($memoKey);
+        if ($memo !== null) {
+            // Re-parse through the row boundary: the memo pool is shared
+            // with entity verdicts, and the typed law lives in one place.
+            return self::decodeRows($memo);
         }
 
         try {
@@ -797,7 +960,16 @@ final class MusicBrainzApi
                 return null;
             }
 
-            return is_array($data['images'] ?? null) ? self::decodeRows($data['images']) : null;
+            if (!is_array($data['images'] ?? null)) {
+                return null;
+            }
+
+            $images = self::decodeRows($data['images']);
+            if ($images !== []) {
+                self::resultMemoStore($memoKey, $images);
+            }
+
+            return $images;
         } catch (\Throwable $e) {
             $this->logger->warning('MusicBrainz: failed to fetch cover art', [
                 'release_mbid' => $releaseMbid,

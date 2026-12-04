@@ -116,6 +116,273 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertNull($result);
     }
 
+    /**
+     * phlix-musicbrainz-005 [S-musicbrainz-10]: the bounded MBID→result memo.
+     * A rescan used to re-walk the search→release→artist chain and re-pay a
+     * pacing slot per exchange even when the ETag memo answered every leg
+     * with a 304 — header-cheap, never PACING-cheap. This layer sits ABOVE
+     * requestCached and answers stable entity lookups outright.
+     */
+    public function testResultMemoServesSecondReleaseLookupWithoutTransport(): void
+    {
+        $mbid = '46e86bb0-da81-fc70-4f3a-17ae0ab7c8e2';
+        $client = new class ($mbid) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function __construct(private readonly string $mbid)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $this->mbid,
+                    'title' => 'Memoized Album',
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $first = $api->getRelease($mbid);
+        $second = $api->getRelease($mbid);
+
+        $this->assertNotNull($first);
+        $this->assertSame($first, $second, 'The second lookup must serve the identical verdict.');
+        $this->assertCount(1, $client->urls, 'A memo hit must cost ZERO HTTP — no pacing slot re-paid.');
+    }
+
+    public function testResultMemoNeverFossilizesNullVerdicts(): void
+    {
+        // Acceptance law (c): a null collapse is miss-or-failure
+        // (M-MUSICBRAINZ-04) and must never become a memo verdict — the
+        // same discipline that keeps transport failures out of the negative
+        // memo. The next attempt re-pays and may succeed.
+        $mbid = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $client = new class ($mbid) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function __construct(private readonly string $mbid)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+                if (count($this->urls) === 1) {
+                    return HttpResponse::failure();
+                }
+
+                return HttpResponse::fromBody((string) json_encode(['id' => $this->mbid, 'name' => 'Healed Artist']));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $this->assertNull($api->getArtist($mbid), 'Transport failure collapses to null (M-MUSICBRAINZ-04).');
+        $this->assertSame(
+            'Healed Artist',
+            $api->getArtist($mbid)['name'] ?? null,
+            'A null verdict must not fossilize — the retry re-pays and heals.'
+        );
+        $this->assertCount(2, $client->urls, 'Failure re-paid, success served; the store stays verdict-clean.');
+        $this->assertCount(1, $this->resultMemoStore(), 'Only the successful verdict is retained.');
+    }
+
+    public function testResultMemoKeysTheFinalIncludeVocabulary(): void
+    {
+        // Distinct vocabularies are distinct verdicts (S-09 leg-shape law):
+        // a base-shape memo must never answer a widened request.
+        $mbid = '46e86bb0-da81-fc70-4f3a-17ae0ab7c8e2';
+        $client = new class ($mbid) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function __construct(private readonly string $mbid)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode(['id' => $this->mbid]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $api->getRelease($mbid);
+        $api->getRelease($mbid);
+        $api->getRelease($mbid, ['recordings']);
+
+        $this->assertCount(2, $client->urls, 'Same vocabulary is free; a different one re-pays.');
+        $this->assertCount(2, $this->resultMemoStore(), 'Memo keys carry the inc vocabulary as its own discriminator.');
+    }
+
+    public function testMalformedMbidRefusalNeverBecomesAMemoVerdict(): void
+    {
+        $client = new class implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::failure();
+            }
+        };
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+
+        $this->assertNull($api->getRelease('not-an-mbid'));
+        $this->assertNull($api->getRelease('not-an-mbid'));
+        $this->assertSame([], $client->urls, 'A format refusal must not dial the transport.');
+        $this->assertSame([], $this->resultMemoStore(), 'Refusals are rejected at the gate, never memoized.');
+    }
+
+    public function testResultMemoEntryExpiresAtItsTtlWindow(): void
+    {
+        $mbid = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $client = new class ($mbid) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function __construct(private readonly string $mbid)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode(['id' => $this->mbid]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $api->getArtist($mbid);
+        $api->getArtist($mbid);
+        $this->assertCount(1, $client->urls);
+
+        $property = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
+        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
+        $memo = $property->getValue();
+        $key = (string) array_key_first($memo);
+        $memo[$key]['expiresAtHrMs'] = 1; // age past the window
+        $property->setValue(null, $memo);
+
+        $api->getArtist($mbid);
+        $this->assertCount(2, $client->urls, 'Stale entries re-pay — this memo re-arms, it never pins forever.');
+    }
+
+    public function testResultMemoAggregateBytesStayUnderCeiling(): void
+    {
+        // Acceptance law (b): bounds mirror the ETag 256 KiB / 4 MiB style.
+        // ~100 KiB payloads fit the per-entry ceiling, so the AGGREGATE cap
+        // must be what evicts — with the tracked sum exact.
+        $client = new class implements HttpClientInterface {
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $mbid = substr($url, strrpos($url, '/') + 1);
+
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $mbid,
+                    'name' => str_repeat('z', 100 * 1024),
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        for ($i = 0; $i < 60; $i++) {
+            $api->getArtist(sprintf('11111111-2222-3333-4444-%012d', $i));
+        }
+
+        $memoProperty = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
+        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
+        $memo = $memoProperty->getValue();
+        $bytesProperty = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemoBytes');
+        $tracked = $bytesProperty->getValue();
+
+        $this->assertGreaterThan(0, count($memo), 'The memo must retain real working set, not evict everything.');
+        $this->assertLessThan(60, count($memo), 'Distinct lookups beyond the bounds must FIFO/cap-evict.');
+        $this->assertLessThanOrEqual(4 * 1024 * 1024, $tracked, 'The aggregate byte ceiling binds.');
+        $sum = 0;
+        foreach ($memo as $entry) {
+            $sum += $entry['bytes'];
+        }
+        $this->assertSame($sum, $tracked, 'Tracked sum must stay exact against the entries held (MBS-6 discipline).');
+    }
+
+    public function testCoverArtListingMemoServesRepeatReleasesWithoutTransport(): void
+    {
+        $mbid = '094ec1a7-6fea-aae2-2781-9f166f0b2e95';
+        $client = new class implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode([
+                    'images' => [['front' => true, 'image' => 'https://covers.coverartarchive.org/i/memo']],
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $first = $api->getCoverArt($mbid);
+        $second = $api->getCoverArt($mbid);
+
+        $this->assertNotNull($first);
+        $this->assertSame($first, $second);
+        $this->assertCount(1, $client->urls, 'A non-empty listing is a successful verdict — the repeat is free.');
+    }
+
+    public function testEmptyCoverArtListingIsNotFossilized(): void
+    {
+        // images:[] collapses to an empty list — indistinguishable from "no
+        // art" at this boundary, so it is NOT a retained verdict: genuine
+        // absence stays owned by the TTL-bounded negative memo at the
+        // request layer, and a later upload heals on the next lookup.
+        $mbid = '094ec1a7-6fea-aae2-2781-9f166f0b2e95';
+        $client = new class implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode(['images' => []]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $api->getCoverArt($mbid);
+        $api->getCoverArt($mbid);
+
+        $this->assertCount(2, $client->urls, 'An empty listing re-pays — only non-empty verdicts are retained.');
+        $this->assertSame([], $this->resultMemoStore());
+    }
+
+    /**
+     * Read the private result-memo store for pins (shape asserted live).
+     *
+     * @return array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}>
+     */
+    private function resultMemoStore(): array
+    {
+        $property = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
+
+        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
+        $memo = $property->getValue();
+
+        return $memo;
+    }
+
     public function testGetArtistReturnsDataOnSuccess(): void
     {
         $httpClient = new class implements HttpClientInterface {

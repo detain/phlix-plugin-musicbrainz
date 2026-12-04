@@ -242,6 +242,22 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $this->assertCount(2, $broken, 'A server 500 is NOT a "known absent" verdict; no negative memo.');
     }
 
+    /**
+     * Age every result-memo entry (phlix-musicbrainz-005) so pins that test
+     * the REQUEST-layer memo laws still reach the transport: the bounded
+     * MBID-result memo would otherwise answer the repeat lookup outright.
+     */
+    private static function ageResultMemo(): void
+    {
+        $property = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
+        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
+        $memo = $property->getValue();
+        foreach ($memo as $key => $entry) {
+            $memo[$key]['expiresAtHrMs'] = 1;
+        }
+        $property->setValue(null, $memo);
+    }
+
     public function testEtagConditionalGetServesCachedBodyOn304(): void
     {
         $body = '{"id":"14652a6d-3c79-cb58-72e1-29a99be739e4","name":"Etagged Artist"}';
@@ -255,6 +271,8 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
 
         $first = $api->getArtist('14652a6d-3c79-cb58-72e1-29a99be739e4');
         $this->assertSame('Etagged Artist', $first['name'] ?? null);
+
+        self::ageResultMemo();
 
         $second = $api->getArtist('14652a6d-3c79-cb58-72e1-29a99be739e4');
         $this->assertSame('Etagged Artist', $second['name'] ?? null, 'The 304 must be served from the ETag memo.');
@@ -314,6 +332,7 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         });
 
         $this->assertNotEmpty($api->getArtist('14652a6d-3c79-cb58-72e1-29a99be739e4'));
+        self::ageResultMemo();
         $second = $api->getArtist('14652a6d-3c79-cb58-72e1-29a99be739e4');
         $this->assertArrayHasKey('If-None-Match', $this->calls[1]['headers'], 'Sub-ceiling bodies keep revalidating.');
         $this->assertSame(json_decode($fits, true)['name'], $second['name'] ?? null, 'The 304 serves from the memo.');
@@ -397,7 +416,9 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
 
         $second = $api->getFrontCover($mbid);
         $this->assertSame($first, $second, 'Serving stays correct; only the retention is refused.');
-        $this->assertCount(4, $this->calls, 'An over-ceiling rendition must be re-resolved, never pinned.');
+        // The listing leg now rides the result memo (phlix-musicbrainz-005):
+        // re-resolution costs the rendition dial alone (disclosed 4 -> 3).
+        $this->assertCount(3, $this->calls, 'Only the unretained rendition re-dials.');
 
         $property = new \ReflectionProperty(MusicBrainzApi::class, 'coverMemo');
         /** @var array<string, mixed> $memo */
@@ -449,6 +470,7 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $before = $store->getValue();
         $this->assertCount(1, $before, 'Fixture premise: the poisoned entry reached the memo.');
 
+        self::ageResultMemo();
         $second = $api->getArtist($mbid);
 
         $this->assertCount(2, $this->calls);
@@ -488,7 +510,9 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         });
 
         $api->getArtist($mbid);
+        self::ageResultMemo();
         $this->assertSame('Fresh', $api->getArtist($mbid)['name'] ?? null);
+        self::ageResultMemo();
         $third = $api->getArtist($mbid);
 
         $this->assertArrayNotHasKey('If-None-Match', $this->calls[1]['headers']);
