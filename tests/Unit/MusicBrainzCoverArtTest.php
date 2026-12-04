@@ -42,10 +42,11 @@ final class MusicBrainzCoverArtTest extends TestCase
      *
      * @param list<array<string, mixed>> $listing
      * @param array<string, string>      $bodies URL fragment => 200 body
+     * @param bool                       $listingFails answer the listing with a transport failure
      */
-    private function api(array $listing, array $bodies = []): object
+    private function api(array $listing, array $bodies = [], bool $listingFails = false): object
     {
-        $client = new class ($listing, $bodies) implements HttpClientInterface {
+        $client = new class ($listing, $bodies, $listingFails) implements HttpClientInterface {
             /** @var list<string> */
             public array $dialed = [];
 
@@ -53,14 +54,20 @@ final class MusicBrainzCoverArtTest extends TestCase
              * @param list<array<string, mixed>> $listing
              * @param array<string, string>      $bodies
              */
-            public function __construct(private array $listing, private array $bodies)
-            {
+            public function __construct(
+                private array $listing,
+                private array $bodies,
+                private bool $listingFails = false
+            ) {
             }
 
             public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
             {
                 $this->dialed[] = $url;
                 if ($url === MusicBrainzCoverArtTest::HOST) {
+                    if ($this->listingFails) {
+                        return HttpResponse::failure();
+                    }
                     return HttpResponse::fromBody(json_encode(['images' => $this->listing], JSON_THROW_ON_ERROR));
                 }
 
@@ -177,6 +184,71 @@ final class MusicBrainzCoverArtTest extends TestCase
         $harness = $this->api([]);
 
         $this->assertNull($harness->api->getFrontCover(self::RELEASE_MBID));
+        $this->assertSame([self::HOST], $harness->client->dialed);
+    }
+
+    /* ---------------------------------------------------------------------
+     * hasCoverArt() — the presence leg (phlix-musicbrainz-015). The
+     * enrichment path answers "is there art?" from the listing alone; every
+     * test below pins ZERO image-byte dials. getFrontCover() keeps its full
+     * blob contract above for callers that genuinely want the rendition.
+     * ------------------------------------------------------------------ */
+
+    public function testHasCoverArtAnswersFromListingWithoutByteDial(): void
+    {
+        $harness = $this->api([[
+            'front' => true,
+            'image' => self::HOST . '/full.jpg',
+            'thumbnails' => ['small' => self::HOST . '/thumb-250.jpg', 'large' => self::HOST . '/thumb-1200.jpg'],
+        ]], ['/thumb-1200.jpg' => 'PNG']);
+
+        $this->assertTrue($harness->api->hasCoverArt(self::RELEASE_MBID));
+        $this->assertSame(
+            [self::HOST],
+            $harness->client->dialed,
+            'presence is answered from the listing — not a single image byte is requested.'
+        );
+    }
+
+    public function testHasCoverArtPrimaryRowMeansArt(): void
+    {
+        $harness = $this->api([[
+            'front' => false,
+            'types' => ['Primary'],
+            'image' => self::HOST . '/full.jpg',
+        ]]);
+
+        $this->assertTrue($harness->api->hasCoverArt(self::RELEASE_MBID));
+        $this->assertSame([self::HOST], $harness->client->dialed);
+    }
+
+    public function testHasCoverArtEmptyListingMeansNoArt(): void
+    {
+        $harness = $this->api([]);
+
+        $this->assertFalse($harness->api->hasCoverArt(self::RELEASE_MBID));
+        $this->assertSame([self::HOST], $harness->client->dialed);
+    }
+
+    public function testHasCoverArtRefusesMalformedMbidWithoutAnyDial(): void
+    {
+        $harness = $this->api([['front' => true, 'image' => self::HOST . '/full.jpg']]);
+
+        // MBS-5 shape gate at the entry: a format refusal is answered before
+        // the network is touched (no junk key can churn anything).
+        $this->assertFalse($harness->api->hasCoverArt('not-an-mbid'));
+        $this->assertSame([], $harness->client->dialed);
+    }
+
+    public function testHasCoverArtListingFailureCollapsesToFalse(): void
+    {
+        // M-MUSICBRAINZ-04 indistinguishable-null shape: a failed fetch reads
+        // as "no art seen". The persisted marker is monotone
+        // (MusicBrainzPlugin::persist()), so a transient miss can never erase
+        // a previously-seen true.
+        $harness = $this->api([], [], true);
+
+        $this->assertFalse($harness->api->hasCoverArt(self::RELEASE_MBID));
         $this->assertSame([self::HOST], $harness->client->dialed);
     }
 }

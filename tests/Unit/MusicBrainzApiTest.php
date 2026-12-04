@@ -214,7 +214,15 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertSame('aliases+tags+genres', $captured->inc);
     }
 
-    public function testGetReleaseDefaultIncMatchesLookupVocabulary(): void
+    /**
+     * phlix-musicbrainz-014: the shipped release default used to carry the
+     * recordings+artist-rels+release-rels vocabulary — nothing in the plugin
+     * reads it, and `inc=recordings` embeds multi-megabyte tracklists into
+     * every default lookup. The default is now the BASE ws/2 release shape
+     * (media/format and every other enrichment field live there), and the
+     * request ships no `inc` key at all.
+     */
+    public function testGetReleaseDefaultShipsNoIncludeVocabulary(): void
     {
         $captured = new class implements HttpClientInterface {
             public ?string $inc = null;
@@ -229,7 +237,33 @@ final class MusicBrainzApiTest extends TestCase
         $api = new MusicBrainzApi($captured, 'Test/1.0 (test@example.com)', 0);
         $api->getRelease('54736453-1283-7eb6-02ab-1bae8501ee4c');
 
-        $this->assertSame('recordings+artist-rels+release-rels', $captured->inc);
+        $this->assertNull(
+            $captured->inc,
+            'the default release lookup must not ship the unread inc vocabulary.'
+        );
+    }
+
+    /**
+     * The opt-in leg of the same law (phlix-musicbrainz-014): callers that
+     * DO pass includes still get them on the wire — only the unread default
+     * was dropped.
+     */
+    public function testGetReleaseExplicitIncStillShipsTheVocabulary(): void
+    {
+        $captured = new class implements HttpClientInterface {
+            public ?string $inc = null;
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->inc = isset($query['inc']) ? (string) $query['inc'] : null;
+                return HttpResponse::fromBody(is_string(json_encode(['id' => '54736453-1283-7eb6-02ab-1bae8501ee4c'])) ? (string)json_encode(['id' => '54736453-1283-7eb6-02ab-1bae8501ee4c']) : null);
+            }
+        };
+
+        $api = new MusicBrainzApi($captured, 'Test/1.0 (test@example.com)', 0);
+        $api->getRelease('54736453-1283-7eb6-02ab-1bae8501ee4c', ['recordings', 'release-rels']);
+
+        $this->assertSame('recordings+release-rels', $captured->inc);
     }
 
     public function testGetRecordingDefaultIncMatchesLookupVocabulary(): void

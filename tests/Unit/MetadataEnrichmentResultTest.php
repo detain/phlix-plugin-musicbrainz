@@ -61,7 +61,7 @@ final class MetadataEnrichmentResultTest extends TestCase
     public function testHasDataReturnsTrueWhenAlbumArtPresent(): void
     {
         $result = new MetadataEnrichmentResult(
-            albumArtBase64: base64_encode('fake image data')
+            hasAlbumArt: true
         );
 
         $this->assertTrue($result->hasData());
@@ -72,13 +72,12 @@ final class MetadataEnrichmentResultTest extends TestCase
         $artistData = ['name' => 'Artist'];
         $albumData = ['title' => 'Album'];
         $trackData = [['title' => 'Track']];
-        $albumArt = base64_encode('image');
 
         $result = new MetadataEnrichmentResult(
             artistData: $artistData,
             albumData: $albumData,
             trackData: $trackData,
-            albumArtBase64: $albumArt
+            hasAlbumArt: true
         );
 
         $array = $result->toArray();
@@ -86,7 +85,7 @@ final class MetadataEnrichmentResultTest extends TestCase
         $this->assertSame($artistData, $array['artist']);
         $this->assertSame($albumData, $array['album']);
         $this->assertSame($trackData, $array['tracks']);
-        $this->assertSame($albumArt, $array['album_art']);
+        $this->assertTrue($array['album_art'], 'presence marker, never pixels (phlix-musicbrainz-015).');
         $this->assertArrayNotHasKey('acoustid', $array);
     }
 
@@ -99,6 +98,6 @@ final class MetadataEnrichmentResultTest extends TestCase
         $this->assertSame([], $array['artist']);
         $this->assertSame([], $array['album']);
         $this->assertSame([], $array['tracks']);
-        $this->assertNull($array['album_art']);
+        $this->assertFalse($array['album_art']);
     }
 }

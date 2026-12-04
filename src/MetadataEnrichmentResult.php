@@ -27,13 +27,18 @@ final class MetadataEnrichmentResult
      * @param array<string, mixed> $trackData ONE flat track record, as parsed by
      *                                        MetadataEnricher::extractRecordingData() —
      *                                        not a list of tracks
-     * @param string|null $albumArtBase64 Base64-encoded album artwork
+     * @param bool $hasAlbumArt Cover-art PRESENCE marker (phlix-musicbrainz-015):
+     *                          true when the release carries at least one Cover
+     *                          Art Archive row. No image bytes are fetched or
+     *                          carried — every consumer only ever tested the
+     *                          old blob for non-null, and persistence stored a
+     *                          boolean marker either way.
      */
     public function __construct(
         public readonly array $artistData = [],
         public readonly array $albumData = [],
         public readonly array $trackData = [],
-        public readonly ?string $albumArtBase64 = null,
+        public readonly bool $hasAlbumArt = false,
     ) {
     }
 
@@ -47,7 +52,7 @@ final class MetadataEnrichmentResult
         return !empty($this->artistData)
             || !empty($this->albumData)
             || !empty($this->trackData)
-            || $this->albumArtBase64 !== null;
+            || $this->hasAlbumArt;
     }
 
     /**
@@ -58,6 +63,10 @@ final class MetadataEnrichmentResult
      * {@see self::$trackData}, not a list (M-MUSICBRAINZ-22). Readers must
      * treat it as one `array<string, mixed>` record.
      *
+     * `'album_art'` is the boolean presence marker, not image data
+     * (phlix-musicbrainz-015); it always was the value persistence kept
+     * (MusicBrainzPlugin::persist() replaced the blob before writing).
+     *
      * @return array<string, mixed>
      */
     public function toArray(): array
@@ -66,7 +75,7 @@ final class MetadataEnrichmentResult
             'artist' => $this->artistData,
             'album' => $this->albumData,
             'tracks' => $this->trackData,
-            'album_art' => $this->albumArtBase64,
+            'album_art' => $this->hasAlbumArt,
         ];
     }
 }

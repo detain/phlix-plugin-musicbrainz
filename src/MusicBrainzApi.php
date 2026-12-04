@@ -704,6 +704,18 @@ final class MusicBrainzApi
     /**
      * Get detailed release (album) information by MusicBrainz ID.
      *
+     * Enrichment-leg economy (phlix-musicbrainz-014): the shipped default
+     * used to carry ['recordings', 'artist-rels', 'release-rels'] — a
+     * vocabulary the sole production caller
+     * ({@see MetadataEnricher::fetchAlbumData()}) never reads. Everything it
+     * extracts (title, date, country, barcode, label-info, artist-credit,
+     * media[].format, asin) lives in the BASE ws/2 release shape, while
+     * `inc=recordings` embeds the release's full tracklist — multi-megabyte
+     * bodies burning the JSON byte budget and churning the shared response
+     * memo for nobody. The default is now the base lookup, and an empty
+     * include vocabulary ships no `inc` key at all; callers that genuinely
+     * want the extras pass them explicitly.
+     *
      * @param string $mbid MusicBrainz release ID
      * @param array<string> $inc Additional includes (recordings, artist-rels, etc.)
      *
@@ -712,16 +724,19 @@ final class MusicBrainzApi
      *   transport error) — indistinguishable at this boundary
      *   (M-MUSICBRAINZ-04); transport/JSON failures are logged.
      */
-    public function getRelease(string $mbid, array $inc = ['recordings', 'artist-rels', 'release-rels']): ?array
+    public function getRelease(string $mbid, array $inc = []): ?array
     {
         if (!$this->acceptMbid('release', $mbid)) {
             return null;
         }
 
-        $response = $this->get("/release/{$mbid}", [
-            'fmt' => 'json',
-            'inc' => implode('+', $inc),
-        ]);
+        $query = ['fmt' => 'json'];
+        $vocabulary = implode('+', $inc);
+        if ($vocabulary !== '') {
+            $query['inc'] = $vocabulary;
+        }
+
+        $response = $this->get("/release/{$mbid}", $query);
 
         return self::hasEntityId($response) ? $response : null;
     }
@@ -794,6 +809,44 @@ final class MusicBrainzApi
 
             return null;
         }
+    }
+
+    /**
+     * Whether a release has cover art, answered from the Cover Art Archive
+     * LISTING alone — zero image-byte requests.
+     *
+     * Enrichment-leg economy (phlix-musicbrainz-015): the enrichment path
+     * used to reach this answer through {@see getFrontCover()} and keep only
+     * whether the result was non-null — but reaching it dialed a rendition
+     * through the paced 1 req/s limiter and buffered up to 10 MiB of image
+     * bytes that were base64-encoded solely so a null/non-null test could
+     * survive to persistence, which stores a boolean marker either way. The
+     * listing below is the presence answer itself: any image row (front or
+     * Primary) means art exists, and the row check costs the one request the
+     * path already needs. Listings ride the ETag memo and the negative cache
+     * at the request layer, so steady-state presence costs no fresh HTTP at
+     * all.
+     *
+     * A fetch failure collapses to false (the M-MUSICBRAINZ-04 indistinguish-
+     * able-null shape, same as the blob path's null): the persisted marker is
+     * monotone (see {@see MusicBrainzPlugin::persist()}), so a transient miss
+     * can never erase a previously-seen true.
+     *
+     * @param string $releaseMbid MusicBrainz release ID
+     *
+     * @return bool true when the release has at least one cover-art row.
+     */
+    public function hasCoverArt(string $releaseMbid): bool
+    {
+        // MBS-5 law, same as getFrontCover(): the shape gate refuses at the
+        // entry — a format refusal is never a network verdict.
+        if (!$this->acceptMbid('cover-art-release', $releaseMbid)) {
+            return false;
+        }
+
+        $images = $this->getCoverArt($releaseMbid);
+
+        return $images !== null && $images !== [];
     }
 
     /**

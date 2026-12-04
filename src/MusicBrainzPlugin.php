@@ -450,7 +450,7 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
                 'has_artist' => !empty($result->artistData),
                 'has_album' => !empty($result->albumData),
                 'has_tracks' => !empty($result->trackData),
-                'has_album_art' => $result->albumArtBase64 !== null,
+                'has_album_art' => $result->hasAlbumArt,
             ]);
         }
 
@@ -461,12 +461,14 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      * Persist enrichment back to the item's metadata via the host
      * {@see ItemRepository::update()}.
      *
-     * The raw cover-art blob is NOT written into `metadata_json` (a boolean
-     * marker is stored instead) — artwork ingestion needs a dedicated host
-     * hook (Wave 2), and inlining base64 would bloat the row.
+     * The raw cover-art blob is neither fetched nor written into
+     * `metadata_json` (a boolean presence marker is stored instead, answered
+     * from the Cover Art Archive listing — phlix-musicbrainz-015) — artwork
+     * ingestion needs a dedicated host hook (Wave 2), and inlining base64
+     * would bloat the row.
      *
      * Partial results MERGE instead of replacing: a section this run did not
-     * produce (empty array, or a null art blob when art was seen before)
+     * produce (empty array, or a false art marker when art was seen before)
      * carries the previously persisted section forward, so one failed leg of
      * one enrichment can never silently erase a complete earlier result.
      *
@@ -489,10 +491,10 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
             }
         }
 
-        // Replace the base64 image blob with a monotone presence marker: once
-        // artwork has been persisted for this item, later runs keep the flag
-        // until a future art-ingestion hook owns it. See class docblock.
-        $enriched['album_art'] = $result->albumArtBase64 !== null || ($prior['album_art'] ?? null) === true;
+        // Presence is a monotone marker: once artwork has been seen for this
+        // item, later runs keep the flag until a future art-ingestion hook
+        // owns it. See class docblock.
+        $enriched['album_art'] = $result->hasAlbumArt || ($prior['album_art'] ?? null) === true;
 
         $metadata['musicbrainz'] = $enriched;
 

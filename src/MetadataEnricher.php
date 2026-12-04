@@ -17,8 +17,9 @@ use Psr\Log\NullLogger;
 /**
  * Service for enriching media items with MusicBrainz metadata.
  *
- * Orchestrates searches against the MusicBrainz API, fetches cover art,
- * and assembles enrichment results.
+ * Orchestrates searches against the MusicBrainz API, answers cover-art
+ * presence from the Cover Art Archive listing (phlix-musicbrainz-015 — no
+ * image bytes are fetched), and assembles enrichment results.
  *
  * @package Phlix\Plugin\MusicBrainz
  * @since 0.1.0
@@ -69,7 +70,7 @@ final class MetadataEnricher
         $artistData = [];
         $albumData = [];
         $trackData = [];
-        $albumArtBase64 = null;
+        $hasAlbumArt = false;
 
         // Search based on depth
         if ($this->settings->searchDepth === 'fast') {
@@ -83,7 +84,7 @@ final class MetadataEnricher
                     if ($albumMbid !== null) {
                         $leg = $this->resolveAlbumAndArt($albumMbid);
                         $albumData = $leg['album'];
-                        $albumArtBase64 = $leg['art'];
+                        $hasAlbumArt = $leg['art'];
                     }
                 }
             }
@@ -101,7 +102,7 @@ final class MetadataEnricher
                     if ($albumMbid !== null) {
                         $leg = $this->resolveAlbumAndArt($albumMbid);
                         $albumData = $leg['album'];
-                        $albumArtBase64 = $leg['art'];
+                        $hasAlbumArt = $leg['art'];
                     }
 
                     // Get artist from recording
@@ -124,7 +125,7 @@ final class MetadataEnricher
                     if ($albumMbid !== null) {
                         $leg = $this->resolveAlbumAndArt($albumMbid);
                         $albumData = $leg['album'];
-                        $albumArtBase64 = $leg['art'];
+                        $hasAlbumArt = $leg['art'];
                     }
                 }
             }
@@ -145,7 +146,7 @@ final class MetadataEnricher
             artistData: $artistData,
             albumData: $albumData,
             trackData: $trackData,
-            albumArtBase64: $albumArtBase64,
+            hasAlbumArt: $hasAlbumArt,
         );
     }
 
@@ -457,14 +458,18 @@ final class MetadataEnricher
      * verbatim — a policy change (art gating, rendition rules, budgets)
      * previously had to be made in triplicate and silently missed one.
      *
-     * @return array{album: array<string, mixed>, art: string|null}
+     * The art half answers PRESENCE, not pixels (phlix-musicbrainz-015): the
+     * CAA listing carries it for free, and every consumer of this value only
+     * ever tested it for non-null before persistence stored a boolean marker.
+     *
+     * @return array{album: array<string, mixed>, art: bool}
      */
     private function resolveAlbumAndArt(string $albumMbid): array
     {
         $albumData = $this->fetchAlbumData($albumMbid);
-        $art = null;
+        $art = false;
         if ($this->settings->fetchAlbumArt && !empty($albumData)) {
-            $art = $this->api->getFrontCover($albumMbid);
+            $art = $this->api->hasCoverArt($albumMbid);
         }
 
         return ['album' => $albumData, 'art' => $art];

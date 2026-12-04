@@ -455,8 +455,8 @@ final class MetadataEnricherUncoveredTest extends TestCase
         $this->assertSame('f284f9c7-4d16-9bd4-5870-8b77c976643e', $result->albumData['mbid']);
         $this->assertSame('Fallback Album', $result->albumData['title']);
 
-        // Album art will be null because coverartarchive.org is not mocked,
-        // but the code path to fetch it is exercised
-        $this->assertNull($result->albumArtBase64);
+        // Album art will be false because coverartarchive.org is not mocked,
+        // but the code path to check it is exercised
+        $this->assertFalse($result->hasAlbumArt);
     }
 }
