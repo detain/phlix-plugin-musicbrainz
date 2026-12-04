@@ -327,9 +327,8 @@ final class MusicBrainzApiJsonBudgetTest extends TestCase
             $h->api->searchArtists('artist' . $i);
         }
 
-        $store = new \ReflectionProperty(MusicBrainzApi::class, 'etagStore');
         /** @var array<string, array{body: string}> $entries */
-        $entries = $store->getValue();
+        $entries = MusicBrainzApi::processStateForTesting()['etagStore'];
         $sum = array_sum(array_map(static fn (array $e): int => strlen($e['body']), $entries));
         $ceiling = 4 * 1024 * 1024;
 
@@ -337,7 +336,10 @@ final class MusicBrainzApiJsonBudgetTest extends TestCase
         $this->assertGreaterThan(0, count($entries), 'Memo still retains recent entries.');
         $this->assertLessThan(60, count($entries), 'Older entries were FIFO-evicted.');
 
-        $counter = new \ReflectionProperty(MusicBrainzApi::class, 'etagStoreBytes');
-        $this->assertSame($sum, $counter->getValue(), 'Tracked byte sum must equal the real sum.');
+        $this->assertSame(
+            $sum,
+            MusicBrainzApi::processStateForTesting()['etagStoreBytes'],
+            'Tracked byte sum must equal the real sum.'
+        );
     }
 }

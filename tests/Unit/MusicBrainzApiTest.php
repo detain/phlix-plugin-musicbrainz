@@ -262,18 +262,32 @@ final class MusicBrainzApiTest extends TestCase
             }
         };
 
-        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $clock = new class {
+            public int $t = 100000;
+        };
+        $api = new MusicBrainzApi(
+            $client,
+            'Test/1.0 (test@example.com)',
+            0,
+            null,
+            null,
+            static fn (): int => $clock->t
+        );
         $api->getArtist($mbid);
         $api->getArtist($mbid);
         $this->assertCount(1, $client->urls);
 
-        $property = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
-        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
-        $memo = $property->getValue();
+        // S-musicbrainz-19: the entry expires at the pinned RESULT_MEMO_TTL_MS
+        // of 3_600_000 ms (one hour) — literal, never re-read from the class.
+        $memo = MusicBrainzApi::processStateForTesting()['resultMemo'];
         $key = (string) array_key_first($memo);
-        $memo[$key]['expiresAtHrMs'] = 1; // age past the window
-        $property->setValue(null, $memo);
+        $this->assertSame(
+            100000 + 3_600_000,
+            $memo[$key]['expiresAtHrMs'],
+            'Entries must expire exactly one pinned hour after the verdict.'
+        );
 
+        $clock->t = 100000 + 3_600_000; // the stale check is <=, the boundary itself re-pays
         $api->getArtist($mbid);
         $this->assertCount(2, $client->urls, 'Stale entries re-pay — this memo re-arms, it never pins forever.');
     }
@@ -300,11 +314,9 @@ final class MusicBrainzApiTest extends TestCase
             $api->getArtist(sprintf('11111111-2222-3333-4444-%012d', $i));
         }
 
-        $memoProperty = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
-        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
-        $memo = $memoProperty->getValue();
-        $bytesProperty = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemoBytes');
-        $tracked = $bytesProperty->getValue();
+        $state = MusicBrainzApi::processStateForTesting();
+        $memo = $state['resultMemo'];
+        $tracked = $state['resultMemoBytes'];
 
         $this->assertGreaterThan(0, count($memo), 'The memo must retain real working set, not evict everything.');
         $this->assertLessThan(60, count($memo), 'Distinct lookups beyond the bounds must FIFO/cap-evict.');
@@ -343,9 +355,7 @@ final class MusicBrainzApiTest extends TestCase
             $api->getRelease($mbid);
         }
 
-        $memoProperty = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
-        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
-        $memo = $memoProperty->getValue();
+        $memo = MusicBrainzApi::processStateForTesting()['resultMemo'];
 
         $this->assertCount(
             256,
@@ -463,10 +473,9 @@ final class MusicBrainzApiTest extends TestCase
             'The refusal must not evict the healthy entry.'
         );
 
-        $bytesProperty = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemoBytes');
         $this->assertSame(
             $memo['artist|' . $small . '|aliases+tags+genres']['bytes'],
-            $bytesProperty->getValue(),
+            MusicBrainzApi::processStateForTesting()['resultMemoBytes'],
             'Tracked bytes cover only what is held.'
         );
 
@@ -578,16 +587,14 @@ final class MusicBrainzApiTest extends TestCase
     }
 
     /**
-     * Read the private result-memo store for pins (shape asserted live).
+     * Read the result-memo store through the @internal test seam (shape asserted live).
      *
      * @return array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}>
      */
     private function resultMemoStore(): array
     {
-        $property = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
-
         /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
-        $memo = $property->getValue();
+        $memo = MusicBrainzApi::processStateForTesting()['resultMemo'];
 
         return $memo;
     }
@@ -1032,6 +1039,8 @@ final class MusicBrainzApiTest extends TestCase
      * into the documented empty result (M-MUSICBRAINZ-04 law) with exactly
      * one warning naming it, never reaches the transport, and consumes no
      * pacing reservation; once the window clears the next exchange runs.
+     * The window is opened through the production 429 path and the clock
+     * seam ages it out — no wall-clock dependence, no reflection.
      */
     public function testMultiSecondBackoffParkIsRefusedNotSleptOutsideCoroutine(): void
     {
@@ -1042,49 +1051,74 @@ final class MusicBrainzApiTest extends TestCase
             {
                 $this->dialed++;
 
-                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
+                return $this->dialed === 1
+                    ? new HttpResponse(429, null, ['retry-after' => '1'])
+                    : HttpResponse::fromBody((string) json_encode(['artists' => []]));
             }
         };
 
         $logger = $this->refusalRecordingLogger();
-        // No seam => production blocking sleeper; delay 0 keeps any wait
-        // beyond slot-normal attributable to the injected window alone.
-        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0, $logger);
+        // No sleeper seam => production blocking sleeper; delay 0 keeps any
+        // wait beyond slot-normal attributable to the backoff window alone.
+        $clock = new class {
+            public int $t = 100000;
+        };
+        $api = new MusicBrainzApi(
+            $client,
+            'Test/1.0 (test@example.com)',
+            0,
+            $logger,
+            null,
+            static fn (): int => $clock->t
+        );
 
-        $window = new \ReflectionProperty(MusicBrainzApi::class, 'backoffUntilHrMs');
-        $reservation = new \ReflectionProperty(MusicBrainzApi::class, 'nextSlotHrMs');
-        $window->setValue(null, (int) (hrtime(true) / 1000000) + 500);
+        // Open a 1000ms Retry-After window through the production path.
+        $api->searchArtists('x');
+        $this->assertSame(1, $client->dialed, 'The opening exchange dials normally.');
+        $state = MusicBrainzApi::processStateForTesting();
+        $this->assertSame(100000 + 1000, $state['backoffUntilHrMs'], 'Retry-After 1s opened the window on the seam clock.');
+        $this->assertSame(100000, $state['nextSlotHrMs'], 'Delay 0 leaves the reservation at the dial slot.');
 
         $start = hrtime(true);
         $result = $api->searchArtists('x');
         $elapsedMs = (hrtime(true) - $start) / 1000000;
 
         $this->assertSame([], $result, 'A refused park collapses to the documented empty result.');
-        $this->assertSame(0, $client->dialed, 'The refusal must fire before the transport.');
+        $this->assertSame(1, $client->dialed, 'The refusal must fire before the transport.');
         $this->assertLessThan(
             100,
             $elapsedMs,
-            'The ~500ms window must NOT have been slept (the phlix-musicbrainz-003 freeze).'
+            'The 1000ms window must NOT have been slept (the phlix-musicbrainz-003 freeze).'
         );
-        $this->assertNull(
-            $reservation->getValue(null),
+        $this->assertSame(
+            100000,
+            MusicBrainzApi::processStateForTesting()['nextSlotHrMs'],
             'A refused exchange must not consume a pacing reservation — it defers.'
         );
 
         $warnings = array_values(array_filter(
             $logger->records,
             static fn (array $r): bool => $r['level'] === 'warning'
+                && str_contains((string) ($r['context']['error'] ?? ''), 'refused')
         ));
-        $this->assertCount(1, $warnings, 'Exactly one warning on the refused exchange.');
+        $this->assertCount(
+            1,
+            $warnings,
+            'Exactly one warning names the refusal (the opening 429 exchange carries its own, distinct).'
+        );
         $this->assertSame('MusicBrainz: API request failed', $warnings[0]['message']);
         $this->assertStringContainsString('refused', (string) $warnings[0]['context']['error']);
 
-        // Deferral, not death: clearing the window lets the next exchange
-        // run and the reservation advance for the request that actually ran.
-        $window->setValue(null, null);
+        // Deferral, not death: once the seam clock passes the window the next
+        // exchange runs and the reservation advances for the request that ran.
+        $clock->t = 100000 + 1001;
         $api->searchArtists('y');
-        $this->assertSame(1, $client->dialed);
-        $this->assertNotNull($reservation->getValue(null));
+        $this->assertSame(2, $client->dialed);
+        $this->assertNotSame(
+            100000,
+            MusicBrainzApi::processStateForTesting()['nextSlotHrMs'],
+            'The exchange that actually ran advanced the reservation.'
+        );
     }
 
     /**
@@ -1093,7 +1127,8 @@ final class MusicBrainzApiTest extends TestCase
      * seam still RECEIVES the multi-second park outside a coroutine (the
      * seam harms no wall clock) — exactly what keeps the M-MUSICBRAINZ-08
      * StatusFlow observation pins alive on the serial bench. If the guard
-     * ever binds on seams too, this pin reddens.
+     * ever binds on seams too, this pin reddens. The park is pinned EXACT
+     * through the clock seam: a 1000ms Retry-After window pays 1000ms.
      */
     public function testSeamOwnedSleeperStillReceivesBackoffParksOutsideCoroutine(): void
     {
@@ -1105,23 +1140,34 @@ final class MusicBrainzApiTest extends TestCase
             {
                 $this->dialed++;
 
-                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
+                return $this->dialed === 1
+                    ? new HttpResponse(429, null, ['retry-after' => '1'])
+                    : HttpResponse::fromBody((string) json_encode(['artists' => []]));
             }
         };
         $sleeper = static function (int $ms) use (&$waits): void {
             $waits[] = $ms;
         };
 
-        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0, null, $sleeper);
+        $clock = new class {
+            public int $t = 100000;
+        };
+        $api = new MusicBrainzApi(
+            $client,
+            'Test/1.0 (test@example.com)',
+            0,
+            null,
+            $sleeper,
+            static fn (): int => $clock->t
+        );
 
-        $window = new \ReflectionProperty(MusicBrainzApi::class, 'backoffUntilHrMs');
-        $window->setValue(null, (int) (hrtime(true) / 1000000) + 500);
-
+        // Call 1 opens the window; call 2 pays it through the seam, then dials.
+        $api->searchArtists('x');
         $api->searchArtists('x');
 
         $this->assertCount(1, $waits);
-        $this->assertGreaterThanOrEqual(450, $waits[0], 'The seam still observes the window park.');
-        $this->assertSame(1, $client->dialed, 'Seam-owned parks are honored, never refused.');
+        $this->assertSame(1000, $waits[0], 'The seam observes the full window park, exactly.');
+        $this->assertSame(2, $client->dialed, 'Seam-owned parks are honored, never refused.');
     }
 }
 

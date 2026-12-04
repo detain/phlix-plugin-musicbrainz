@@ -128,7 +128,7 @@ final class MusicBrainzMbidGateTest extends TestCase
             $this->assertNull($api->getFrontCover($junk));
         }
 
-        $memo = (new \ReflectionProperty(MusicBrainzApi::class, 'coverMemo'))->getValue();
+        $memo = MusicBrainzApi::processStateForTesting()['coverMemo'];
         $this->assertIsArray($memo);
         $this->assertSame(
             [self::RELEASE_MBID],

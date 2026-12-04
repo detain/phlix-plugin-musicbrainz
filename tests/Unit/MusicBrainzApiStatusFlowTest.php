@@ -5,6 +5,10 @@
  * (M-MUSICBRAINZ-08: 429/503 must drive a real backoff;
  *  M-MUSICBRAINZ-09: ETag conditional GET, 404 negative memo, cover memo).
  *
+ * S-musicbrainz-19: the API is driven through its constructor clock seam
+ * (a fake monotonic millisecond source) instead of private-property
+ * surgery; observable production behavior is unchanged.
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -22,19 +26,21 @@ use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
 final class MusicBrainzApiStatusFlowTest extends TestCase
 {
     /** @var array<int, int> sleeper seam capture */
-    /** @var array<int, int> */
     public array $slept = [];
 
-    /** @var array<int, array{url: string, headers: array<string,string>}> */
-    /** @var array<int, array{url: string, headers: array<string,string>}> */
+    /** @var array<int, array{url: string, headers: array<string,string>}> dial capture */
     public array $calls = [];
+
+    /** Fake monotonic millisecond clock handed to every API this test builds. */
+    public int $now = 100000;
 
     protected function setUp(): void
     {
         parent::setUp();
-        \Phlix\Plugin\MusicBrainz\MusicBrainzApi::clearProcessState();
+        MusicBrainzApi::clearProcessState();
         $this->slept = [];
         $this->calls = [];
+        $this->now = 100000;
     }
 
     /**
@@ -63,20 +69,22 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
             null,
             function (int $ms): void {
                 $this->slept[] = $ms;
-            }
+            },
+            static fn (): int => $test->now
         );
     }
 
     /**
-     * MBS-1 disclosed rotation: pacing slots are now reserved process-wide
-     * up front, and the no-op test sleeper never lets real time pass, so a
-     * reserved slot would stay "in the future" forever. Drop it to model
-     * the elapsed park (the backoff level/window state is left untouched).
+     * MBS-1 disclosed rotation: pacing slots are reserved process-wide up
+     * front, and the no-op test sleeper never lets real time pass, so a
+     * reserved slot would stay "in the future" forever. Advance the fake
+     * clock one millisecond past the reservation to model the elapsed
+     * park (the backoff level/window state is left untouched).
      */
     private function elapsePacingSlot(): void
     {
-        $prop = new \ReflectionProperty(MusicBrainzApi::class, 'nextSlotHrMs');
-        $prop->setValue(null, null);
+        $reservation = MusicBrainzApi::processStateForTesting()['nextSlotHrMs'];
+        $this->now = max($this->now, (($reservation ?? $this->now) + 1));
     }
 
     public function testRateLimitedResponsesDriveExponentialBackoffAndReset(): void
@@ -129,7 +137,8 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $api = new MusicBrainzApi($client, 'PhlixTest/1.0 (https://example.com/contact)', 1100, null,
             static function (int $ms) use (&$slept): void {
                 $slept[] = $ms;
-            });
+            },
+            static fn (): int => $test->now);
 
         $api->searchArtists('x');   // 503 -> level1 park >= 2200
         $api->searchArtists('x');   // pays >=2200; 503 -> level2 park >= 4400
@@ -143,7 +152,7 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         // Reset: a later 429 escalates from level 0 again.
         $slept = [];
         $this->calls = [];
-        $client2 = new class ($this) implements HttpClientInterface {
+        $client2 = new class ($test) implements HttpClientInterface {
             public function __construct(private object $test)
             {
             }
@@ -160,7 +169,8 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $api2 = new MusicBrainzApi($client2, 'PhlixTest/1.0 (https://example.com/contact)', 1100, null,
             static function (int $ms) use (&$slept): void {
                 $slept[] = $ms;
-            });
+            },
+            static fn (): int => $test->now);
         $api2->searchArtists('x');
         $api2->searchArtists('x');
         $this->assertCount(1, $slept);
@@ -198,7 +208,8 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $api = new MusicBrainzApi($client, 'PhlixTest/1.0 (https://example.com/contact)', 1100, null,
             static function (int $ms) use (&$slept): void {
                 $slept[] = $ms;
-            });
+            },
+            static fn (): int => $test->now);
 
         $api->searchArtists('x');   // 503 -> level1 park >= 2200
         $api->searchArtists('x');   // pays >= 2200; transport failure -> no change
@@ -242,20 +253,109 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $this->assertCount(2, $broken, 'A server 500 is NOT a "known absent" verdict; no negative memo.');
     }
 
+    public function testNegativeMemoStopsRedialsUntilTheOneHourWindowCloses(): void
+    {
+        // S-musicbrainz-19 (finding 017): NEGATIVE_TTL_MS — pinned at the
+        // literal 3_600_000 ms (one hour) below, never re-read from the
+        // class, so a silent constant move reddens this pin — governs how
+        // long a 404 verdict contains itself. With the constructor clock
+        // seam both sides of the boundary are deterministic.
+        $mbid = '6be2ca40-6763-c2a3-75fd-22aa2ca28eac';
+        $api = $this->api(static fn (int $n): HttpResponse => new HttpResponse(404, null));
+
+        $this->assertNull($api->getRecording($mbid));
+        $this->assertCount(1, $this->calls);
+        $memo = MusicBrainzApi::processStateForTesting()['negativeCache'];
+        $this->assertCount(1, $memo, 'A 404 must open a negative-memo window.');
+        $key = (string) array_key_first($memo);
+        $this->assertSame(
+            $this->now + 3_600_000,
+            $memo[$key],
+            'The window must close exactly one pinned hour after the verdict.'
+        );
+
+        // One millisecond inside the window: the verdict is served negative
+        // without ever touching transport (the skip-redial arm).
+        $this->now += 3_599_999;
+        $this->assertNull($api->getRecording($mbid));
+        $this->assertCount(1, $this->calls, 'A live negative memo must skip the redial.');
+
+        // The store arm uses strict `>` on the expiry, so the exact hour
+        // boundary re-pays the lookup and re-arms a fresh window.
+        $this->now += 1;
+        $this->assertNull($api->getRecording($mbid));
+        $this->assertCount(2, $this->calls, 'An expired negative memo must re-pay the lookup.');
+        $memo = MusicBrainzApi::processStateForTesting()['negativeCache'];
+        $this->assertArrayHasKey($key, $memo, 'The re-verdict re-arms the window.');
+        $this->assertSame($this->now + 3_600_000, $memo[$key]);
+    }
+
+    public function testPositiveVerdictProceedsToTransportAndNeverWritesTheNegativeMemo(): void
+    {
+        // S-musicbrainz-19 (finding 017) proceed arm: only the genuine-absent
+        // 404 verdict enters the negative memo; a 200 must walk through to
+        // the transport and stay out of the negative store.
+        $mbid = '14652a6d-3c79-cb58-72e1-29a99be739e4';
+        $api = $this->api(static fn (int $n): HttpResponse => HttpResponse::fromBody('{"id":"' . $mbid . '","name":"Clean"}'));
+
+        $this->assertSame('Clean', $api->getArtist($mbid)['name'] ?? null);
+        $this->assertCount(1, $this->calls, 'A positive miss must reach the transport.');
+        $this->assertSame(
+            [],
+            MusicBrainzApi::processStateForTesting()['negativeCache'],
+            'Only 404s belong in the negative memo; a 200 must never seed it.'
+        );
+    }
+
+    public function testNegativeMemoEvictsTheOldestVerdictAtTheEntryCap(): void
+    {
+        // S-musicbrainz-19 (finding 017): NEGATIVE_CACHE_SIZE — pinned at the
+        // literal 512 below — is the FIFO relief valve keeping an MBID crawl
+        // from growing the negative memo unboundedly in a resident worker.
+        $api = $this->api(static fn (int $n): HttpResponse => new HttpResponse(404, null));
+        $firstKey = null;
+        for ($i = 0; $i < 512; $i++) {
+            $this->assertNull($api->getArtist(sprintf('99999999-8888-7777-6666-%012d', $i)));
+            if ($i === 0) {
+                $firstKey = (string) array_key_first(MusicBrainzApi::processStateForTesting()['negativeCache']);
+            }
+        }
+
+        $this->assertCount(512, $this->calls, 'Fixture premise: 512 distinct dials.');
+        $this->assertCount(512, MusicBrainzApi::processStateForTesting()['negativeCache'], 'The memo fills to its pinned cap.');
+
+        // One more verdict evicts exactly the oldest entry (FIFO).
+        $this->assertNull($api->getArtist('99999999-8888-7777-6666-000000000512'));
+        $memo = MusicBrainzApi::processStateForTesting()['negativeCache'];
+        $this->assertCount(512, $memo, 'The cap must hold after eviction pressure.');
+        $this->assertArrayNotHasKey($firstKey, $memo, 'The oldest verdict must be the one evicted.');
+
+        // The evicted verdict re-pays its lookup; the newest stays contained.
+        $dials = count($this->calls);
+        $this->assertNull($api->getArtist('99999999-8888-7777-6666-000000000000'));
+        $this->assertCount($dials + 1, $this->calls, 'An evicted verdict must re-dial.');
+        $this->assertNull($api->getArtist('99999999-8888-7777-6666-000000000512'));
+        $this->assertCount($dials + 1, $this->calls, 'A resident verdict stays negative-memoized.');
+    }
+
     /**
      * Age every result-memo entry (phlix-musicbrainz-005) so pins that test
      * the REQUEST-layer memo laws still reach the transport: the bounded
      * MBID-result memo would otherwise answer the repeat lookup outright.
+     * With the fake clock this advances "now" one millisecond past the
+     * furthest stored expiry — the same lapse the reflection age of old
+     * forced by rewriting the expiry field, now through the public seam.
      */
-    private static function ageResultMemo(): void
+    private function ageResultMemo(): void
     {
-        $property = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
-        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
-        $memo = $property->getValue();
-        foreach ($memo as $key => $entry) {
-            $memo[$key]['expiresAtHrMs'] = 1;
+        $horizon = 0;
+        foreach (MusicBrainzApi::processStateForTesting()['resultMemo'] as $entry) {
+            $horizon = max($horizon, (int) $entry['expiresAtHrMs']);
         }
-        $property->setValue(null, $memo);
+
+        if ($horizon > 0) {
+            $this->now = $horizon + 1;
+        }
     }
 
     public function testEtagConditionalGetServesCachedBodyOn304(): void
@@ -272,7 +372,7 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $first = $api->getArtist('14652a6d-3c79-cb58-72e1-29a99be739e4');
         $this->assertSame('Etagged Artist', $first['name'] ?? null);
 
-        self::ageResultMemo();
+        $this->ageResultMemo();
 
         $second = $api->getArtist('14652a6d-3c79-cb58-72e1-29a99be739e4');
         $this->assertSame('Etagged Artist', $second['name'] ?? null, 'The 304 must be served from the ETag memo.');
@@ -332,7 +432,7 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         });
 
         $this->assertNotEmpty($api->getArtist('14652a6d-3c79-cb58-72e1-29a99be739e4'));
-        self::ageResultMemo();
+        $this->ageResultMemo();
         $second = $api->getArtist('14652a6d-3c79-cb58-72e1-29a99be739e4');
         $this->assertArrayHasKey('If-None-Match', $this->calls[1]['headers'], 'Sub-ceiling bodies keep revalidating.');
         $this->assertSame(json_decode($fits, true)['name'], $second['name'] ?? null, 'The 304 serves from the memo.');
@@ -360,10 +460,7 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $this->assertNull($api->getFrontCover($mbid));
         $this->assertCount(1, $this->calls, 'Within the window even a failure memo short-circuits re-fetches.');
 
-        $property = new \ReflectionProperty(MusicBrainzApi::class, 'coverMemo');
-        /** @var array<string, mixed> $memo */
-        $memo = $property->getValue();
-        $entry = $memo[$mbid] ?? null;
+        $entry = MusicBrainzApi::processStateForTesting()['coverMemo'][$mbid] ?? null;
         $this->assertIsArray($entry, 'Cover memo entries must be shaped (art plus expiry).');
         $this->assertArrayHasKey('expiresAtHrMs', $entry);
         $this->assertIsInt(
@@ -371,19 +468,19 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
             'A null cover entry must carry a bounded expiry, never live forever.'
         );
 
-        $entry['expiresAtHrMs'] = 1; // age it past the window
-        $memo[$mbid] = $entry;
-        $property->setValue(null, $memo);
+        // Age it past the window on the fake clock (same lapse the old
+        // reflection write of 1 forced, now through the seam).
+        $this->now = (int) $entry['expiresAtHrMs'] + 1;
 
         $art = $api->getFrontCover($mbid);
         $this->assertNotNull($art, 'An expired null entry must re-resolve, letting a blip heal.');
         $this->assertCount(3, $this->calls, 'Re-resolution costs one listing and one image dial.');
 
-        /** @var array<string, mixed> $after */
-        $after = $property->getValue();
-        $this->assertArrayHasKey('expiresAtHrMs', $after[$mbid]);
+        $after = MusicBrainzApi::processStateForTesting()['coverMemo'][$mbid] ?? null;
+        $this->assertIsArray($after);
+        $this->assertArrayHasKey('expiresAtHrMs', $after);
         $this->assertNull(
-            $after[$mbid]['expiresAtHrMs'],
+            $after['expiresAtHrMs'],
             'Successful art entries stay memoized indefinitely (no expiry), bounded only by FIFO and bytes.'
         );
     }
@@ -420,10 +517,11 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         // re-resolution costs the rendition dial alone (disclosed 4 -> 3).
         $this->assertCount(3, $this->calls, 'Only the unretained rendition re-dials.');
 
-        $property = new \ReflectionProperty(MusicBrainzApi::class, 'coverMemo');
-        /** @var array<string, mixed> $memo */
-        $memo = $property->getValue();
-        $this->assertArrayNotHasKey($mbid, $memo, 'The over-ceiling blob must not sit in the memo.');
+        $this->assertArrayNotHasKey(
+            $mbid,
+            MusicBrainzApi::processStateForTesting()['coverMemo'],
+            'The over-ceiling blob must not sit in the memo.'
+        );
     }
 
     /**
@@ -465,12 +563,10 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
 
         $this->assertSame('Poisoned Artist', $api->getArtist($mbid)['name'] ?? null, 'First fetch serves normally.');
 
-        $store = new \ReflectionProperty(MusicBrainzApi::class, 'etagStore');
-        /** @var array<string, array{etag: string}> $before */
-        $before = $store->getValue();
+        $before = MusicBrainzApi::processStateForTesting()['etagStore'];
         $this->assertCount(1, $before, 'Fixture premise: the poisoned entry reached the memo.');
 
-        self::ageResultMemo();
+        $this->ageResultMemo();
         $second = $api->getArtist($mbid);
 
         $this->assertCount(2, $this->calls);
@@ -482,7 +578,7 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         foreach ($this->calls[1]['headers'] as $value) {
             $this->assertStringNotContainsString($poisoned, $value, 'No header may carry the poisoned bytes.');
         }
-        $this->assertSame([], $store->getValue(), 'The poisoned memo entry must be dropped, not merely skipped.');
+        $this->assertSame([], MusicBrainzApi::processStateForTesting()['etagStore'], 'The poisoned memo entry must be dropped, not merely skipped.');
         $this->assertNotSame(
             'Poisoned Artist',
             $second['name'] ?? null,
@@ -510,9 +606,9 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         });
 
         $api->getArtist($mbid);
-        self::ageResultMemo();
+        $this->ageResultMemo();
         $this->assertSame('Fresh', $api->getArtist($mbid)['name'] ?? null);
-        self::ageResultMemo();
+        $this->ageResultMemo();
         $third = $api->getArtist($mbid);
 
         $this->assertArrayNotHasKey('If-None-Match', $this->calls[1]['headers']);

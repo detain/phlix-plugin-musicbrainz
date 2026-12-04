@@ -261,30 +261,67 @@ final class MusicBrainzApiUncoveredTest extends TestCase
         $this->assertSame([], $result);
     }
 
-    public function testApplyRateLimitingInCoroutineContext(): void
+    /**
+     * [S-musicbrainz-19] the pacing law of $nextSlotHrMs, told without any
+     * wall-clock ceiling: every exchange reserves the slot AFTER it
+     * (slot + delay), so the following call's park equals the reservation's
+     * remaining depth — exactly 100ms, then 200ms with the seam sleeper
+     * freezing time — and a call arriving at/after the reserved slot pays
+     * nothing. The old version of this pin measured usleep() drift
+     * (<50ms / >=90ms); the clock seam makes the same law assertable as
+     * exact integers.
+     */
+    public function testNextSlotReservationParksFollowUpCallsWithoutWallClockCeilings(): void
     {
-        // Test that rate limiting works even when lastRequestTime is null initially
         $httpClient = new class implements HttpClientInterface {
             public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
             {
-                return HttpResponse::fromBody(is_string(json_encode(['artists' => []])) ? (string)json_encode(['artists' => []]) : null);
+                return HttpResponse::fromBody((string) json_encode(['artists' => []]));
             }
         };
 
-        $api = new MusicBrainzApi($httpClient, 'Test/1.0 (test@example.com)', 100);
+        $waits = [];
+        $sleeper = static function (int $ms) use (&$waits): void {
+            $waits[] = $ms;
+        };
+        $clock = new class {
+            public int $t = 100000;
+        };
 
-        // First call - no delay
-        $start1 = microtime(true);
+        $api = new MusicBrainzApi(
+            $httpClient,
+            'Test/1.0 (test@example.com)',
+            1000,
+            null,
+            $sleeper,
+            static fn (): int => $clock->t
+        );
+
+        // First call at a clear slot dispatches immediately and reserves now+delay.
+        // (delay 1000, not 100: parseRateLimitDelay clamps sub-MIN values up to
+        // MIN_RATE_LIMIT_DELAY_MS=1000, and a silent clamp was this pin's old
+        // fuzz's quiet partner — exact integers demand the true effective delay.)
         $api->searchArtists('test1');
-        $elapsed1 = (microtime(true) - $start1) * 1000;
+        $this->assertSame([], $waits, 'A clear slot never parks.');
+        $this->assertSame(
+            101000,
+            MusicBrainzApi::processStateForTesting()['nextSlotHrMs'],
+            'The exchange reserves slot + delay up front.'
+        );
 
-        // Second call - should have delay
-        $start2 = microtime(true);
+        // Frozen clock: the follow-up pays the reservation's exact depth.
         $api->searchArtists('test2');
-        $elapsed2 = (microtime(true) - $start2) * 1000;
+        $api->searchArtists('test3');
+        $this->assertSame(
+            [1000, 2000],
+            $waits,
+            'Stacking reservations pay exactly 1000ms then 2000ms — no timing fuzz.'
+        );
 
-        $this->assertLessThan(50, $elapsed1, 'First call should be fast');
-        $this->assertGreaterThanOrEqual(90, $elapsed2, 'Second call should be delayed');
+        // Time finally passes: a call arriving at the reserved slot is on time.
+        $clock->t = 103000;
+        $api->searchArtists('test4');
+        $this->assertSame([1000, 2000], $waits, 'A call at/after the reserved slot does not park.');
     }
 
     /**
@@ -391,8 +428,8 @@ final class MusicBrainzApiUncoveredTest extends TestCase
 
         $sleeper = static function (int $ms) use ($record): void {
             $record('park');
-            $channel = (new \ReflectionProperty(MusicBrainzApi::class, 'limiterChannel'))->getValue(null);
-            $record('tokens:' . ($channel === null ? 'null' : (string) $channel->stats()['queue_num']));
+            $tokens = MusicBrainzApi::processStateForTesting()['limiterFreeTokens'];
+            $record('tokens:' . ($tokens === null ? 'null' : (string) $tokens));
         };
 
         $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 1100, null, $sleeper);

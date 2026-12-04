@@ -186,6 +186,9 @@ final class MusicBrainzApi
     /** @var callable(int):void Test seam for the pacing/backoff sleep */
     private $sleeper;
 
+    /** @var callable():int Test seam for the monotonic decision clock (S-musicbrainz-19) */
+    private $clock;
+
     /**
      * phlix-musicbrainz-003: true when no test seam replaced the sleeper,
      * i.e. the production sleeper would raw-usleep a multi-second park
@@ -283,7 +286,8 @@ final class MusicBrainzApi
         string $userAgent = MusicBrainzSettings::DEFAULT_USER_AGENT,
         int $rateLimitDelay = 1100,
         ?LoggerInterface $logger = null,
-        ?callable $sleeper = null
+        ?callable $sleeper = null,
+        ?callable $clock = null
     ) {
         $this->httpClient = $httpClient ?? new HttpClient();
         $this->userAgent = MusicBrainzSettings::parseUserAgent($userAgent);
@@ -299,6 +303,11 @@ final class MusicBrainzApi
                 usleep($ms * 1000);
             }
         };
+        // S-musicbrainz-19: the monotonic decision clock joins the sleeper
+        // seam so pacing/backoff/TTL pins drive time through the public
+        // constructor instead of private-property surgery. Production
+        // default is the same hrtime() stamp as before — behavior identical.
+        $this->clock = $clock ?? static fn (): int => (int)(hrtime(true) / 1000000);
         // Deliberately NOT calling initLimiterChannel() here: constructing
         // (and pre-filling) a Swoole\Coroutine\Channel is a coroutine-only
         // operation. Instantiating this class outside a coroutine (plain
@@ -331,12 +340,59 @@ final class MusicBrainzApi
     }
 
     /**
-     * Monotonic milliseconds — immune to wall-clock jumps (NTP, DST, manual
-     * setback) which the old microtime-based pacing was exposed to.
+     * Read-only snapshot of the process-wide memo/pacing/backoff state for
+     * tests (S-musicbrainz-19). @internal — no production consumer may bind
+     * on it; every key mirrors a private static exactly as stored.
+     *
+     * @return array{
+     *     negativeCache: array<string, int>,
+     *     coverMemo: array<string, array{art: string|null, expiresAtHrMs: int|null}>,
+     *     etagStore: array<string, array{etag: string, body: string, headers: array<string, string>}>,
+     *     etagStoreBytes: int,
+     *     resultMemo: array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}>,
+     *     resultMemoBytes: int,
+     *     nextSlotHrMs: int|null,
+     *     backoffUntilHrMs: int|null,
+     *     backoffLevel: int,
+     *     limiterFreeTokens: int|null
+     * }
      */
-    private static function monotonicMs(): int
+    public static function processStateForTesting(): array
     {
-        return (int)(hrtime(true) / 1000000);
+        $channel = self::$limiterChannel;
+        $freeTokens = null;
+        if ($channel !== null) {
+            // The native Swoole stub declares stats() untyped; parse the shape
+            // at the boundary instead of casting mixed.
+            $stats = $channel->stats();
+            if (is_array($stats) && isset($stats['queue_num']) && is_int($stats['queue_num'])) {
+                $freeTokens = $stats['queue_num'];
+            }
+        }
+
+        return [
+            'negativeCache' => self::$negativeCache,
+            'coverMemo' => self::$coverMemo,
+            'etagStore' => self::$etagStore,
+            'etagStoreBytes' => self::$etagStoreBytes,
+            'resultMemo' => self::$resultMemo,
+            'resultMemoBytes' => self::$resultMemoBytes,
+            'nextSlotHrMs' => self::$nextSlotHrMs,
+            'backoffUntilHrMs' => self::$backoffUntilHrMs,
+            'backoffLevel' => self::$backoffLevel,
+            'limiterFreeTokens' => $freeTokens,
+        ];
+    }
+
+    /**
+     * Monotonic milliseconds — immune to wall-clock jumps (NTP, DST, manual
+     * setback) which the old microtime-based pacing was exposed to. Routed
+     * through the constructor clock seam (S-musicbrainz-19); the production
+     * default is the same hrtime() stamp, so behavior is unchanged.
+     */
+    private function monotonicMs(): int
+    {
+        return (int) ($this->clock)();
     }
 
     /**
@@ -506,7 +562,7 @@ final class MusicBrainzApi
 
         $expiresAt = self::$negativeCache[$key] ?? null;
         if ($expiresAt !== null) {
-            if ($expiresAt > self::monotonicMs()) {
+            if ($expiresAt > $this->monotonicMs()) {
                 return new HttpResponse(404, null);
             }
             unset(self::$negativeCache[$key]);
@@ -567,7 +623,7 @@ final class MusicBrainzApi
             if (count(self::$negativeCache) >= self::NEGATIVE_CACHE_SIZE) {
                 unset(self::$negativeCache[array_key_first(self::$negativeCache)]);
             }
-            self::$negativeCache[$key] = self::monotonicMs() + self::NEGATIVE_TTL_MS;
+            self::$negativeCache[$key] = $this->monotonicMs() + self::NEGATIVE_TTL_MS;
 
             return $response;
         }
@@ -631,14 +687,14 @@ final class MusicBrainzApi
      *
      * @return array<array-key, mixed>|null
      */
-    private static function resultMemoRead(string $key): ?array
+    private function resultMemoRead(string $key): ?array
     {
         $entry = self::$resultMemo[$key] ?? null;
         if ($entry === null) {
             return null;
         }
 
-        if ($entry['expiresAtHrMs'] <= self::monotonicMs()) {
+        if ($entry['expiresAtHrMs'] <= $this->monotonicMs()) {
             self::resultMemoForget($key);
 
             return null;
@@ -657,7 +713,7 @@ final class MusicBrainzApi
      *
      * @param array<array-key, mixed> $value
      */
-    private static function resultMemoStore(string $key, array $value): void
+    private function resultMemoStore(string $key, array $value): void
     {
         $bytes = strlen(serialize($value));
         if ($bytes > self::RESULT_MEMO_MAX_ENTRY_BYTES) {
@@ -676,7 +732,7 @@ final class MusicBrainzApi
         self::$resultMemo[$key] = [
             'value' => $value,
             'bytes' => $bytes,
-            'expiresAtHrMs' => self::monotonicMs() + self::RESULT_MEMO_TTL_MS,
+            'expiresAtHrMs' => $this->monotonicMs() + self::RESULT_MEMO_TTL_MS,
         ];
         self::$resultMemoBytes += $bytes;
     }
@@ -727,7 +783,7 @@ final class MusicBrainzApi
             $retryAfter !== null ? max($escalatedMs, $retryAfter * 1000) : $escalatedMs
         );
 
-        self::$backoffUntilHrMs = self::monotonicMs() + $parkMs;
+        self::$backoffUntilHrMs = $this->monotonicMs() + $parkMs;
     }
 
     /**
@@ -818,7 +874,7 @@ final class MusicBrainzApi
         }
 
         $memoKey = 'artist|' . $mbid . '|' . implode('+', $inc);
-        $memo = self::resultMemoRead($memoKey);
+        $memo = $this->resultMemoRead($memoKey);
         if ($memo !== null) {
             return $memo;
         }
@@ -832,7 +888,7 @@ final class MusicBrainzApi
             return null;
         }
 
-        self::resultMemoStore($memoKey, $response);
+        $this->resultMemoStore($memoKey, $response);
 
         return $response;
     }
@@ -876,7 +932,7 @@ final class MusicBrainzApi
         }
 
         $memoKey = 'release|' . $mbid . '|' . $vocabulary;
-        $memo = self::resultMemoRead($memoKey);
+        $memo = $this->resultMemoRead($memoKey);
         if ($memo !== null) {
             return $memo;
         }
@@ -887,7 +943,7 @@ final class MusicBrainzApi
             return null;
         }
 
-        self::resultMemoStore($memoKey, $response);
+        $this->resultMemoStore($memoKey, $response);
 
         return $response;
     }
@@ -912,7 +968,7 @@ final class MusicBrainzApi
         }
 
         $memoKey = 'recording|' . $mbid . '|' . implode('+', $inc);
-        $memo = self::resultMemoRead($memoKey);
+        $memo = $this->resultMemoRead($memoKey);
         if ($memo !== null) {
             return $memo;
         }
@@ -926,7 +982,7 @@ final class MusicBrainzApi
             return null;
         }
 
-        self::resultMemoStore($memoKey, $response);
+        $this->resultMemoStore($memoKey, $response);
 
         return $response;
     }
@@ -951,7 +1007,7 @@ final class MusicBrainzApi
         }
 
         $memoKey = 'cover-art|' . $releaseMbid;
-        $memo = self::resultMemoRead($memoKey);
+        $memo = $this->resultMemoRead($memoKey);
         if ($memo !== null) {
             // Re-parse through the row boundary: the memo pool is shared
             // with entity verdicts, and the typed law lives in one place.
@@ -979,7 +1035,7 @@ final class MusicBrainzApi
 
             $images = self::decodeRows($data['images']);
             if ($images !== []) {
-                self::resultMemoStore($memoKey, $images);
+                $this->resultMemoStore($memoKey, $images);
             }
 
             return $images;
@@ -1069,7 +1125,7 @@ final class MusicBrainzApi
 
         $entry = self::$coverMemo[$releaseMbid] ?? null;
         if ($entry !== null) {
-            if ($entry['expiresAtHrMs'] === null || $entry['expiresAtHrMs'] > self::monotonicMs()) {
+            if ($entry['expiresAtHrMs'] === null || $entry['expiresAtHrMs'] > $this->monotonicMs()) {
                 return $entry['art'];
             }
 
@@ -1084,7 +1140,7 @@ final class MusicBrainzApi
             }
             self::$coverMemo[$releaseMbid] = [
                 'art' => null,
-                'expiresAtHrMs' => self::monotonicMs() + self::COVER_MEMO_NULL_TTL_MS,
+                'expiresAtHrMs' => $this->monotonicMs() + self::COVER_MEMO_NULL_TTL_MS,
             ];
 
             return null;
@@ -1588,7 +1644,7 @@ final class MusicBrainzApi
         // overlapping coroutines each claim a distinct slot and stack
         // rateLimitDelay apart instead of all observing the same stale
         // last-dispatch stamp and co-firing after one sleep.
-        $now = self::monotonicMs();
+        $now = $this->monotonicMs();
         $slot = max($now, self::$nextSlotHrMs ?? $now);
 
         if (self::$backoffUntilHrMs !== null && self::$backoffUntilHrMs > $slot) {
