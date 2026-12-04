@@ -315,6 +315,46 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertSame($sum, $tracked, 'Tracked sum must stay exact against the entries held (MBS-6 discipline).');
     }
 
+    public function testResultMemoCountCeilingEvictsOldestFirst(): void
+    {
+        // Acceptance law (b), count arm: trivially small entries can never
+        // reach the 4 MiB aggregate ceiling, so the RESULT_MEMO_SIZE (256)
+        // count bound alone must bind — and eviction must be FIFO: oldest
+        // key first, newest retained.
+        $client = new class implements HttpClientInterface {
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $mbid = substr($url, strrpos($url, '/') + 1);
+
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $mbid,
+                    'title' => 'tiny',
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $ids = [];
+        for ($i = 0; $i < 300; $i++) {
+            $ids[] = sprintf('33333333-4444-5555-6666-%012d', $i);
+        }
+        foreach ($ids as $mbid) {
+            $api->getRelease($mbid);
+        }
+
+        $memoProperty = new \ReflectionProperty(MusicBrainzApi::class, 'resultMemo');
+        /** @var array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}> $memo */
+        $memo = $memoProperty->getValue();
+
+        $this->assertCount(
+            256,
+            $memo,
+            'Retained window must sit at the RESULT_MEMO_SIZE (256) count ceiling.'
+        );
+        $this->assertArrayNotHasKey('release|' . $ids[0] . '|', $memo, 'FIFO eviction: the oldest entry must be gone.');
+        $this->assertArrayHasKey('release|' . $ids[299] . '|', $memo, 'The newest verdict must still be retained.');
+    }
+
     public function testCoverArtListingMemoServesRepeatReleasesWithoutTransport(): void
     {
         $mbid = '094ec1a7-6fea-aae2-2781-9f166f0b2e95';
