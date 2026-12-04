@@ -153,7 +153,7 @@ final class MetadataEnricher
     /**
      * Build search query from available metadata.
      *
-     * Every user-visible string below ultimately lands in a MusicBrainz
+     * Every metadata string below ultimately lands in a MusicBrainz
      * Lucene query. Raw interpolation would let a crafted file tag rewrite
      * the query (field terms, boolean operators, sub-queries), so free-text
      * values are emitted only as escaped quoted phrases. An ISRC is the one

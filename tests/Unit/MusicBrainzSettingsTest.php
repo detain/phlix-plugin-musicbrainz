@@ -185,13 +185,13 @@ final class MusicBrainzSettingsTest extends TestCase
         $this->assertSame('Test/1.0 (test@example.com)', $array['user_agent']);
     }
 
-    public function testSpaProjectionIsDerivedOverTheFieldAllowList(): void
+    public function testSpaProjectionIsDerivedOverTheFieldAllowlist(): void
     {
         // M-MUSICBRAINZ-36: the SPA payload is a projection, not a copy. Every SPA key
         // must exist in the persistence array with the same value, the key
         // set is exactly the reviewed field list, and — the drift alarm — a
         // future persistence key stays OUT of the SPA until it is declared
-        // in the allow list itself (mutation-proven: a canary key added to
+        // in the allowlist itself (mutation-proven: a canary key added to
         // toArray() must not surface here).
         $settings = new MusicBrainzSettings(
             enabled: true,

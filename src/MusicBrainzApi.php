@@ -17,8 +17,8 @@ use Psr\Log\NullLogger;
 /**
  * MusicBrainz API client for searching artists, releases, and recordings.
  *
- * Implements the MusicBrainz API v2 with proper rate limiting (1 req/s),
- * user agent configuration, and proper JSON response handling.
+ * Implements the MusicBrainz API v2 with rate limiting (1 req/s), user
+ * agent configuration, and JSON response handling.
  *
  * SV-4.5: Static per-host concurrency limiting via Swoole Channel semaphore.
  * When running in a Workerman/Swoole coroutine context, concurrent requests
@@ -111,8 +111,9 @@ final class MusicBrainzApi
      * Byte ceiling for one memoized ETag body (M-MUSICBRAINZ-33):
      * the count bound alone let 256 search replies of hundreds of KB each
      * pin tens of MB into a resident worker. A revalidation miss costs one
-     * extra exchange; a retained multi-hundred-KB string costs for the life
-     * of the entry — so oversized bodies are served without being stored.
+     * extra exchange; a retained multi-hundred-KB string costs resident
+     * memory for the life of the entry — so oversized bodies are served
+     * without being stored.
      */
     private const ETAG_MEMO_MAX_BODY_BYTES = 256 * 1024;
 
@@ -752,8 +753,9 @@ final class MusicBrainzApi
      * A 429/503 raises the escalation level (bounded), and the caller-facing
      * park window becomes max(delay * 2^level, Retry-After) capped at
      * MAX_BACKOFF_MS. Any non-rate-limited response the server actually
-     * answered (success, 404, 5xx other than 503) resets the escalation —
-     * the server told us to slow down, and we are no longer being told that.
+     * answered (success, 404, 5xx other than 503) resets the escalation:
+     * the service is replying without throttling, so the next limit signal
+     * starts the climb again from level 1.
      *
      * A transport failure (status === null: DNS/connect/timeout, or a fence
      * refusal) carries no signal from the server at all, so it neither
@@ -862,8 +864,8 @@ final class MusicBrainzApi
      * @since 0.4.0 the default include vocabulary is live-verified: ws/2
      * rejects `genre` (singular) with HTTP 400 "genre is not a valid inc
      * parameter for the artist resource." — the plural `genres` is the only
-     * spelling that answers, and the singular default silently zeroed every
-     * default artist lookup (M-MUSICBRAINZ-11). A successful verdict is
+     * spelling that answers, and the singular form silently zeroed every
+     * artist lookup (M-MUSICBRAINZ-11). A successful verdict is
      * retained by the bounded result memo (phlix-musicbrainz-005); a null
      * verdict is never stored and re-pays the lookup.
      */
@@ -1313,7 +1315,7 @@ final class MusicBrainzApi
             }
 
             // M-29: hard byte cap BEFORE the base64 copy — a hostile or
-            // misconfigured endpoint on an allow-listed host must never be
+            // misconfigured endpoint on an allowlisted host must never be
             // able to balloon a resident worker's memory. The transport
             // already enforces the same budget; this belt covers transports
             // that deliver an over-budget body anyway.
@@ -1531,8 +1533,8 @@ final class MusicBrainzApi
 
     /**
      * A resource response is only trusted when it carries a non-empty string
-     * `id` — the same law the old inline `?? null ?` ternary expressed, made
-     * readable (M-MUSICBRAINZ-18).
+     * `id` — the same law the old inline existence check expressed, now a
+     * named predicate (M-MUSICBRAINZ-18).
      *
      * @param array<array-key, mixed> $response
      */

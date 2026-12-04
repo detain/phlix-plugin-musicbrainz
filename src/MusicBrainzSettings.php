@@ -44,8 +44,9 @@ final class MusicBrainzSettings
 
     /**
      * Ceiling for the API-layer pacing delay, in milliseconds
-     * (M-MUSICBRAINZ-39): the floor bounds courtesy downward, this bounds
-     * self-harm upward. The parsed value feeds per-request pacing, queue
+     * (M-MUSICBRAINZ-39): the floor guards the server's courtesy budget,
+     * this guards the plugin's own pipeline from self-inflicted stalls. The
+     * parsed value feeds per-request pacing, queue
      * dispatch spacing and the Workerman drain-timer interval at once, so a
      * mistyped 110000 (ms-vs-seconds confusion) used to space every item by
      * two minutes — and 999999999 parked the pipeline for days — silently.
@@ -162,7 +163,8 @@ final class MusicBrainzSettings
 
     /**
      * Parse ANY raw value into a pacing delay in ms, bounded on both sides
-     * by the ToS floor and the self-harm ceiling (M-MUSICBRAINZ-10/-39/-037).
+     * by the ToS floor and the pipeline-stall ceiling
+     * (M-MUSICBRAINZ-10/-39/-037).
      *
      * Unusable shapes (non-int, zero, negative) do not invent their own
      * fate: $whenUnusable is the CALLER's boundary decision. The config

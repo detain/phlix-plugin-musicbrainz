@@ -279,8 +279,9 @@ final class EnrichmentQueue
     }
 
     /**
-     * FIFO snapshot of the pending item IDs (M-MUSICBRAINZ-25): lets the
-     * owner survive a settings-save rebuild without losing the backlog —
+     * FIFO snapshot of the pending item IDs (M-MUSICBRAINZ-25): lets
+     * MusicBrainzPlugin — the queue's holder — survive a settings-save
+     * rebuild without losing the backlog: its
      * {@see MusicBrainzPlugin::configure()} re-enqueues exactly this list
      * onto the fresh queue instead of dropping every awaited enrichment.
      *

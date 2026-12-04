@@ -343,9 +343,10 @@ final class HttpClient implements HttpClientInterface
     /**
      * Non-blocking GET via workerman/http-client with a cooperative wait.
      *
-     * Redirect fence: `allow_redirects => ['max' => 0]` always makes the
-     * library hand the 3xx itself to the success callback; get() follows
-     * (when asked) hop by hop, re-gating every Location. The library has no
+     * Redirect fence: `allow_redirects => ['max' => 0]` always asks the
+     * library to hand the 3xx itself to the success callback; get() then
+     * walks the chain hop by hop, re-gating every Location, unless the
+     * caller disabled following (`followRedirects => false`). The library has no
      * body-size option, so an async `maxResponseBytes` budget is enforced
      * from the Content-Length hint first and from the converted body length
      * second — a hostile endpoint can still make the library buffer one
@@ -779,11 +780,11 @@ final class HttpClient implements HttpClientInterface
             CURLOPT_RETURNTRANSFER => $maxResponseBytes === 0,
             CURLOPT_TIMEOUT => $this->timeout,
             // Never let a URL (or a redirect chain) cross into file://,
-            // gopher:// or any other curl transport beyond HTTP(S), and pin
-            // REDIRECT targets to HTTPS outright: a network-supplied
-            // Location may not downgrade a secured exchange to plain http
-            // (the cover-art walk re-gates hops itself; every other caller
-            // rides this floor too).
+            // gopher:// or any other protocol handler libcurl offers beyond
+            // HTTP(S), and pin REDIRECT targets to HTTPS outright: a
+            // network-supplied Location may not downgrade a secured exchange
+            // to plain http (the cover-art walk re-gates hops itself; every
+            // other caller rides this floor too).
             CURLOPT_PROTOCOLS => CURLPROTO_HTTPS | CURLPROTO_HTTP,
             CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
             // get() follows hop by hop and re-gates each Location (MBS-2).

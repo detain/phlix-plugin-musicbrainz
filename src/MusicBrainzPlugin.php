@@ -55,8 +55,8 @@ use Psr\Log\NullLogger;
  * ## onEnable is cheap ("wire", not "connect")
  *
  * {@see self::onEnable()} does NO network/DB I/O — it only resolves the
- * logger and item repository from the container so it is safe to run across
- * every worker at boot. The actual HTTP ("connect") happens lazily in the
+ * logger and item repository from the container, so every worker can run it
+ * safely at boot. The actual HTTP ("connect") happens lazily in the
  * drain, and only through the non-blocking {@see HttpClient}.
  *
  * @package Phlix\Plugin\MusicBrainz
@@ -220,8 +220,10 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      * {@inheritdoc}
      *
      * Cheap "wire" step ONLY: resolve services from the container. No network,
-     * DB, or migration work happens here so it is safe to run at boot across
-     * every worker (the item-5c3 boot-I/O landmine).
+     * DB, or migration work happens here, so every worker can run it safely at
+     * boot (the registered boot-I/O exception: phlix-server
+     * docs/dev/BLOCKING_IO_EXCEPTIONS.md — the same authority {@see HttpClient}'s
+     * header cites).
      */
     public function onEnable(ContainerInterface $container): void
     {
