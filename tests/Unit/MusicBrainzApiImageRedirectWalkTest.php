@@ -6,11 +6,13 @@
  * The image URLs arrive from a network response body, and every hop the
  * server answers with a `Location` is network-supplied input too. Letting
  * the transport auto-follow redirects means only the FIRST hop is ever
- * checked against the coverartarchive.org allowlist — a legitimate listing
- * pointing at an on-list host could 302 to an internal address and the
+ * checked against the cover-art trust gate — a legitimate listing
+ * pointing at an on-trust host could 302 to an internal address and the
  * transport would fetch it silently. fetchImage() therefore asks the
  * transport to hand back 3xx responses instead of following them,
- * re-validates every resolved Location through the same allowlist gate, and
+ * re-validates every resolved Location through the same gate — the trust
+ * set since phlix-musicbrainz-002 being coverartarchive.org plus
+ * archive.org path-bound to the requested release — and
  * bounds the chain; the hostile hop must never be dialed at all.
  *
  * These tests script the hop chain through the transport interface, so the
@@ -430,5 +432,86 @@ final class MusicBrainzApiImageRedirectWalkTest extends TestCase
             );
             $this->assertLessThanOrEqual(256, mb_strlen((string)$value));
         }
+    }
+
+    /**
+     * The live redirect status of the Cover Art Archive service as of
+     * 2026-11-22 (phlix-musicbrainz-002): a 307 Temporary Redirect from
+     * coverartarchive.org straight onto the release's archive.org item.
+     * Golden shape pinned verbatim — the walk must yield bytes across it.
+     */
+    private function redirect307(string $location): HttpResponse
+    {
+        return new HttpResponse(307, '', ['location' => $location]);
+    }
+
+    /**
+     * phlix-musicbrainz-002 golden pin: the LIVE service shape — listing
+     * under coverartarchive.org names the release image, the image hop
+     * answers 307 onto the archive.org item of the SAME release, and the
+     * bytes come back. Before the trust-set widening this exact chain
+     * returned null on every release.
+     */
+    public function testLiveShapeThirtySevenHopOntoArchiveOrgItemYieldsBytes(): void
+    {
+        $item = 'https://archive.org/download/mbid-' . self::MBID . '/mbid-' . self::MBID . '_12345678_250.jpg';
+        $harness = $this->harness([
+            self::IMAGE => $this->redirect307($item),
+            $item => HttpResponse::fromBody('JPEG'),
+        ]);
+
+        $this->assertSame(base64_encode('JPEG'), $harness->api->getFrontCover(self::MBID));
+        $this->assertSame(
+            [self::LISTING, self::IMAGE, $item],
+            $this->urls($harness->client->dials),
+            'The walk stops at the first successful hop; the item URL is dialed as given.'
+        );
+    }
+
+    /**
+     * The same 307 leg refused when it names a DIFFERENT release's item:
+     * the hop never happens, the chain dies with null.
+     */
+    public function testThirtySevenHopToAnotherReleaseItemIsRefused(): void
+    {
+        $other = 'https://archive.org/download/mbid-0a0b0c0d-0e0f-40a1-8b2c-3d4e5f607182/image.bin';
+        $harness = $this->harness([
+            self::IMAGE => $this->redirect307($other),
+        ]);
+
+        $this->assertNull($harness->api->getFrontCover(self::MBID));
+        $this->assertSame(
+            [self::LISTING, self::IMAGE],
+            $this->urls($harness->client->dials),
+            'A mismatched archive.org hop must not be dialed.'
+        );
+    }
+
+    /**
+     * The 307 leg refused when it leaves the mbid item tree (here the
+     * /details/ namespace on the otherwise-trusted host).
+     */
+    public function testThirtySevenHopToForeignArchiveOrgPathIsRefused(): void
+    {
+        $harness = $this->harness([
+            self::IMAGE => $this->redirect307('https://archive.org/details/some-book/image.bin'),
+        ]);
+
+        $this->assertNull($harness->api->getFrontCover(self::MBID));
+        $this->assertSame([self::LISTING, self::IMAGE], $this->urls($harness->client->dials));
+    }
+
+    /**
+     * Off-trust hosts still refuse on the 307 status too (not just the 302
+     * the older pins used): link-local metadata stays undialed.
+     */
+    public function testThirtySevenHopOffTrustIsRefused(): void
+    {
+        $harness = $this->harness([
+            self::IMAGE => $this->redirect307('https://169.254.169.254/latest/image.bin'),
+        ]);
+
+        $this->assertNull($harness->api->getFrontCover(self::MBID));
+        $this->assertSame([self::LISTING, self::IMAGE], $this->urls($harness->client->dials));
     }
 }

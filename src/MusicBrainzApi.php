@@ -64,8 +64,12 @@ final class MusicBrainzApi
     /**
      * Maximum Location hops fetchImage() will walk for one cover image.
      * Matches the transport's previous auto-follow budget (3) so legit CAA
-     * redirect chains keep working while a cycling/unbounded chain is
-     * refused at a bound — every hop inside the walk is allowlist-gated.
+     * chains keep working while a cycling/unbounded chain is refused at a
+     * bound — every hop inside the walk is trust-gated. The live 2026-11-22
+     * shape the bound must survive is coverartarchive.org/release/<mbid>/…
+     * answering 307 with Location archive.org/download/mbid-<mbid>/… —
+     * archive.org is trusted only path-bound to the requested release
+     * (phlix-musicbrainz-002), so the second hop passes the same gate.
      */
     private const MAX_IMAGE_REDIRECT_HOPS = 3;
 
@@ -869,7 +873,7 @@ final class MusicBrainzApi
 
         foreach ($images as $image) {
             if (($image['front'] ?? false) === true) {
-                return $this->fetchImage(self::coverArtSource($image));
+                return $this->fetchImage(self::coverArtSource($image), $releaseMbid);
             }
         }
 
@@ -877,11 +881,11 @@ final class MusicBrainzApi
         foreach ($images as $image) {
             $types = is_array($image['types'] ?? null) ? $image['types'] : [];
             if (in_array('Primary', $types, true)) {
-                return $this->fetchImage(self::coverArtSource($image));
+                return $this->fetchImage(self::coverArtSource($image), $releaseMbid);
             }
         }
 
-        return $this->fetchImage(self::coverArtSource($images[0]));
+        return $this->fetchImage(self::coverArtSource($images[0]), $releaseMbid);
     }
 
     /**
@@ -922,15 +926,23 @@ final class MusicBrainzApi
      * with the fence options `followRedirects => false` plus the
      * `maxResponseBytes` budget and this method walks the chain itself:
      * resolve the Location (absolute, protocol-relative or path-absolute),
-     * re-run the allowlist gate on it, refuse and log any hop that leaves
-     * the allow-list or downgrades the scheme, and bound the chain to
+     * re-run the trust gate on it, refuse and log any hop that leaves the
+     * cover-art trust set or downgrades the scheme, and bound the chain to
      * MAX_IMAGE_REDIRECT_HOPS so a cycling chain dies at the bound.
      *
-     * @param mixed $url Image URL candidate
+     * The trust set is coverartarchive.org (and subdomains) OR archive.org
+     * (and subdomains) path-bound to this release — the live CAA shape is a
+     * 307 from coverartarchive.org straight onto archive.org/download/
+     * mbid-<mbid>/…, so the $releaseMbid is threaded to every gate to keep
+     * that second hop bound to the item it was requested for
+     * (phlix-musicbrainz-002).
+     *
+     * @param mixed  $url         Image URL candidate
+     * @param string $releaseMbid Gated release MBID the archive.org leg binds to
      *
      * @return string|null Base64-encoded image or null
      */
-    private function fetchImage(mixed $url): ?string
+    private function fetchImage(mixed $url, string $releaseMbid): ?string
     {
         if (!is_string($url) || $url === '') {
             return null;
@@ -944,8 +956,8 @@ final class MusicBrainzApi
         $hops = 0;
 
         while (true) {
-            if (!self::isSafeCoverArtUrl($current)) {
-                $this->logger->warning('MusicBrainz: refused image URL outside coverartarchive.org', [
+            if (!self::isSafeCoverArtUrl($current, $releaseMbid)) {
+                $this->logger->warning('MusicBrainz: refused image URL outside the cover-art trust set', [
                     'url' => Log::logSafe($current),
                 ]);
 
@@ -985,7 +997,7 @@ final class MusicBrainzApi
 
             $status = $response->status;
             if ($status !== null && $status >= 300 && $status < 400) {
-                $next = $this->nextImageHop($response, $current, $hops);
+                $next = $this->nextImageHop($response, $current, $hops, $releaseMbid);
                 if ($next === null) {
                     return null;
                 }
@@ -1024,10 +1036,16 @@ final class MusicBrainzApi
      *
      * Returns the validated absolute target to dial, or null to refuse the
      * chain (over-long chain, missing/unparseable Location, or a target the
-     * allowlist gate rejects — each refusal leaves its own log line).
+     * cover-art trust gate rejects — each refusal leaves its own log line).
+     * The $releaseMbid keeps an archive.org hop bound to the requested
+     * release, mirroring the live 307 shape of phlix-musicbrainz-002.
      */
-    private function nextImageHop(HttpResponse $response, string $current, int $hops): ?string
-    {
+    private function nextImageHop(
+        HttpResponse $response,
+        string $current,
+        int $hops,
+        string $releaseMbid
+    ): ?string {
         if ($hops >= self::MAX_IMAGE_REDIRECT_HOPS) {
             $this->logger->warning('MusicBrainz: refused cover image redirect chain beyond hop limit', [
                 'url' => Log::logSafe($current),
@@ -1040,8 +1058,8 @@ final class MusicBrainzApi
         $location = trim($response->headers['location'] ?? '');
         $target = $location === '' ? null : self::resolveImageRedirect($current, $location);
 
-        if ($target === null || !self::isSafeCoverArtUrl($target)) {
-            $this->logger->warning('MusicBrainz: refused image redirect outside coverartarchive.org', [
+        if ($target === null || !self::isSafeCoverArtUrl($target, $releaseMbid)) {
+            $this->logger->warning('MusicBrainz: refused image redirect outside the cover-art trust set', [
                 'from' => Log::logSafe($current),
                 'to' => Log::logSafe($location),
             ]);
@@ -1089,10 +1107,24 @@ final class MusicBrainzApi
     }
 
     /**
-     * True only for https URLs whose host is the Cover Art Archive domain
-     * itself or a subdomain of it (exact or suffix host match).
+     * True only for https URLs inside the cover-art trust set: the Cover
+     * Art Archive domain itself or a subdomain of it (exact or suffix host
+     * match), OR archive.org (or a subdomain) whose path lies inside the
+     * requested release's own item directory.
+     *
+     * archive.org joins the trust set only because the live CAA shape is a
+     * 307 from coverartarchive.org onto archive.org/download/mbid-<mbid>/…
+     * and listing image/thumbnails values name archive.org item URLs from
+     * the start (phlix-musicbrainz-002: trusting CAA alone broke
+     * fetch_album_art on the live service). The path must begin with
+     * `/download/mbid-<requested-release-mbid>/`, so a poisoned or
+     * confused listing can only ever deliver bytes from the item of the
+     * release actually asked for — foreign paths, other releases' items,
+     * and lookalikes such as `archive.org.evil.example` all fail. Matching
+     * is case-insensitive: MBIDs are hexadecimal and archive.org item
+     * slugs are conventionally case-folded.
      */
-    private static function isSafeCoverArtUrl(string $url): bool
+    private static function isSafeCoverArtUrl(string $url, string $releaseMbid): bool
     {
         $parts = parse_url($url);
         if (!is_array($parts) || ($parts['scheme'] ?? '') !== 'https') {
@@ -1101,7 +1133,41 @@ final class MusicBrainzApi
 
         $host = strtolower((string)($parts['host'] ?? ''));
 
-        return $host === 'coverartarchive.org' || str_ends_with($host, '.coverartarchive.org');
+        if ($host === 'coverartarchive.org' || str_ends_with($host, '.coverartarchive.org')) {
+            return true;
+        }
+
+        $path = isset($parts['path']) ? (string) $parts['path'] : null;
+
+        return self::isArchiveOrgItemOf($host, $path, $releaseMbid);
+    }
+
+    /**
+     * The archive.org leg of the cover-art trust gate: true only when the
+     * host is archive.org or one of its subdomains (item bytes may be
+     * served from any data node) AND the path is inside the requested
+     * release's item directory `/download/mbid-<releaseMbid>/`. The
+     * MBID_PATTERN belt keeps this helper from ever building a prefix out
+     * of a malformed identifier — callers only pass acceptMbid-gated MBIDs
+     * today, so the belt is defence-in-depth, not live routing.
+     */
+    private static function isArchiveOrgItemOf(?string $host, ?string $path, string $releaseMbid): bool
+    {
+        if ($host === null || $path === null) {
+            return false;
+        }
+
+        if ($host !== 'archive.org' && !str_ends_with($host, '.archive.org')) {
+            return false;
+        }
+
+        if (preg_match(self::MBID_PATTERN, $releaseMbid) !== 1) {
+            return false;
+        }
+
+        $itemPrefix = '/download/mbid-' . strtolower($releaseMbid) . '/';
+
+        return str_starts_with(strtolower($path), $itemPrefix);
     }
 
     /**

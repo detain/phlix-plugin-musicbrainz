@@ -294,6 +294,76 @@ final class HttpClientTest extends TestCase
         $this->assertSame(2048, strlen((string)$result->body));
     }
 
+    /**
+     * Transport trust gate, archive.org leg (phlix-musicbrainz-002): the
+     * host is admitted ONLY on the /download/mbid-* item shape, initial dial
+     * and redirect hop alike. Exact-host and true-subdomain; lookalikes and
+     * every other path refuse. This is the COARSE law — a path merely in the
+     * mbid tree passes it, and which release that tree may be is decided by
+     * the API layer's cover-art gate (pinned in MusicBrainzApiImageTrustTest
+     * and MusicBrainzApiImageRedirectWalkTest). Driven through reflection
+     * because isAllowedTarget is the transport's private parse step.
+     */
+    public function testArchiveOrgIsAdmittedOnlyOnItemDownloadShape(): void
+    {
+        $gate = new \ReflectionMethod(HttpClient::class, 'isAllowedTarget');
+        $gate->setAccessible(true);
+        $transport = new HttpClient(5);
+
+        $mbidItem = 'https://archive.org/download/mbid-0a0b0c0d-0e0f-40a1-8b2c-3d4e5f607182/'
+            . 'mbid-0a0b0c0d-0e0f-40a1-8b2c-3d4e5f607182_12345678_250.jpg';
+
+        $refusals = [
+            'bare host root' => 'https://archive.org/',
+            'other namespace' => 'https://archive.org/details/some-book',
+            'non-item download path' => 'https://archive.org/download/other-item/y.jpg',
+            'lookalike suffix' => 'https://archive.org.evil.example/download/mbid-x/y.jpg',
+            'foreign host, mbid-shaped path' => 'https://evil.com/download/mbid-x/y.jpg',
+            'scheme downgrade' => 'http://archive.org/download/mbid-x/y.jpg',
+            'userinfo smuggle' => 'https://ops@archive.org/download/mbid-x/y.jpg',
+        ];
+
+        foreach ([false, true] as $isHop) {
+            $posture = $isHop ? 'as a redirect hop' : 'as an initial dial';
+
+            $this->assertTrue(
+                $gate->invoke($transport, $mbidItem, $isHop),
+                "The mbid item path is trusted {$posture}."
+            );
+            $this->assertTrue(
+                $gate->invoke($transport, 'https://beije.us.archive.org/download/mbid-x/y.jpg', $isHop),
+                "A true archive.org subdomain on the item shape is trusted {$posture}."
+            );
+            $this->assertTrue(
+                $gate->invoke($transport, 'https://archive.org/download/MBID-X/y.jpg', $isHop),
+                "The prefix match is case-insensitive {$posture}."
+            );
+
+            foreach ($refusals as $label => $refuse) {
+                $this->assertFalse(
+                    $gate->invoke($transport, $refuse, $isHop),
+                    "archive.org {$label} must stay outside the transport trust {$posture}."
+                );
+            }
+        }
+    }
+
+    /**
+     * The gate is load-bearing before any socket work: a foreign host that
+     * mimics the archive.org mbid item path yields the failure response
+     * without a trusted dial. The .invalid TLD (RFC 6761, reserved — never
+     * resolvable) keeps this hermetic on the off chance the gate leg were
+     * ever weakened: refusal or dead DNS, no external contact either way.
+     */
+    public function testForeignHostOnMbidShapedPathIsRefusedWithoutDialing(): void
+    {
+        $result = (new HttpClient(5))->get('https://evil.example.invalid/download/mbid-0a0b/y.jpg');
+
+        $this->assertFalse($result->ok());
+        $this->assertNull($result->status);
+        $this->assertNull($result->body);
+    }
+
     public function testGetReturnsNullOnTimeout(): void
     {
         // Declared last: the single-threaded built-in server spends the

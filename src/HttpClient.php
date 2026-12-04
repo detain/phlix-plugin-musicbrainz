@@ -458,18 +458,45 @@ final class HttpClient implements HttpClientInterface
      * The transport trust set (M-MUSICBRAINZ-41, MBS-2): the two services
      * this plugin speaks to. Subdomains are inside the trust (Cover Art
      * Archive serves images from cover subdomains — the redirect-walk suite
-     * pins such a hop as legit); lookalike suffixes are not.
+     * pins such a hop as legit); lookalike suffixes are not. The third leg,
+     * archive.org, is path-bound and lives beside these consts.
      *
      * @var list<string>
      */
     private const ALLOWED_HOSTS = ['musicbrainz.org', 'coverartarchive.org'];
 
     /**
+     * The path-bound trust leg (phlix-musicbrainz-002): archive.org became a
+     * required hop the moment Cover Art Archive started answering its
+     * release redirects (and listing image/thumbnails values) with
+     * archive.org item URLs — refusing the host outright made cover fetch
+     * fail 100% on the live service. The transport therefore admits https
+     * archive.org (and subdomains, from any data node) ONLY on the mbid
+     * item-download shape below. The transport cannot know WHICH release
+     * was asked for; that exact mbid binding is the API layer's cover-art
+     * gate (MusicBrainzApi::isSafeCoverArtUrl). This leg carries the coarse
+     * shape law: nothing outside /download/mbid-* is dialable on
+     * archive.org, so a confused or poisoned hop can never turn the
+     * transport into a general-purpose archive.org fetcher, and lookalike
+     * suffixes stay outside the trust.
+     */
+    private const ARCHIVE_ORG_HOST = 'archive.org';
+
+    /**
+     * Lowercase path prefix of the archive.org leg (see ARCHIVE_ORG_HOST):
+     * the item download tree under which Cover Art Archive stores its
+     * mbid-<uuid> release items.
+     */
+    private const ARCHIVE_ORG_DOWNLOAD_PREFIX = '/download/mbid-';
+
+    /**
      * Parse a dial target into "may we touch the network for this": https
      * only, no userinfo in any position, host exactly on the trust set or a
-     * true subdomain of it. An unparseable URL is illegal — refuse. In the
-     * fixture posture ($allowLoopbackHttp, never production) an initial
-     * (non-hop) target may additionally be http to a loopback host.
+     * true subdomain of it — archive.org excepted, which is admitted only
+     * on its mbid item-download shape (see ARCHIVE_ORG_HOST). An
+     * unparseable URL is illegal — refuse. In the fixture posture
+     * ($allowLoopbackHttp, never production) an initial (non-hop) target
+     * may additionally be http to a loopback host.
      */
     private function isAllowedTarget(string $url, bool $isHop): bool
     {
@@ -505,6 +532,12 @@ final class HttpClient implements HttpClientInterface
             if ($host === $allowed || str_ends_with($host, '.' . $allowed)) {
                 return true;
             }
+        }
+
+        if ($host === self::ARCHIVE_ORG_HOST || str_ends_with($host, '.' . self::ARCHIVE_ORG_HOST)) {
+            $path = strtolower((string)($parts['path'] ?? ''));
+
+            return str_starts_with($path, self::ARCHIVE_ORG_DOWNLOAD_PREFIX);
         }
 
         return false;

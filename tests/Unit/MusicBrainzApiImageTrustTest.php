@@ -5,6 +5,10 @@
  * Cover Art Archive response body named — a hostile/compromised listing
  * could point the transport at internal hosts or other schemes).
  *
+ * phlix-musicbrainz-002 widened the trust set to carry the live service:
+ * archive.org is accepted ONLY on the requested release's own item path
+ * /download/mbid-<release-mbid>/…, every other shape still refuses.
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -20,7 +24,6 @@ use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
 
 final class MusicBrainzApiImageTrustTest extends TestCase
 {
-
     protected function setUp(): void
     {
         parent::setUp();
@@ -128,5 +131,139 @@ final class MusicBrainzApiImageTrustTest extends TestCase
             $api->getFrontCover('f1409172-1d05-42d5-83ea-f703bb3beedb'),
             'A legit on-host image must still be fetched and returned.'
         );
+    }
+
+    /**
+     * The MBID the listing is requested for in every test below (the same
+     * one the pre-002 suites use) and a well-formed but DIFFERENT uuid used
+     * as the mismatched-item decoy.
+     */
+    private const REQUESTED_MBID = 'f1409172-1d05-42d5-83ea-f703bb3beedb';
+    private const OTHER_MBID = '0a0b0c0d-0e0f-40a1-8b2c-3d4e5f607182';
+
+    /**
+     * phlix-musicbrainz-002 acceptance, positive leg: a listing naming the
+     * release's own archive.org item path is fetched and yields bytes.
+     */
+    public function testAcceptsArchiveOrgItemPathOfRequestedRelease(): void
+    {
+        $fetched = [];
+        $api = $this->apiWithPoisonedListing(
+            'https://archive.org/download/mbid-' . self::REQUESTED_MBID . '/image.bin',
+            $fetched
+        );
+
+        $this->assertSame(
+            base64_encode('PILFERED-SECRET'),
+            $api->getFrontCover(self::REQUESTED_MBID),
+            'The live CAA target host must be fetched on its mbid-bound path.'
+        );
+        $this->assertContains(
+            'https://archive.org/download/mbid-' . self::REQUESTED_MBID . '/image.bin',
+            $fetched
+        );
+    }
+
+    /**
+     * Item bytes may be served from any archive.org data node: a true
+     * subdomain on the bound path is inside the trust set.
+     */
+    public function testAcceptsArchiveOrgSubdomainOnBoundPath(): void
+    {
+        $fetched = [];
+        $api = $this->apiWithPoisonedListing(
+            'https://beije.us.archive.org/download/mbid-' . self::REQUESTED_MBID . '/image.bin',
+            $fetched
+        );
+
+        $this->assertNotNull($api->getFrontCover(self::REQUESTED_MBID));
+    }
+
+    /**
+     * Paths on archive.org outside the mbid item tree (e.g. the details
+     * page namespace) are outside the trust set: the gate refuses BEFORE
+     * dialing, so the URL never reaches the transport.
+     */
+    public function testRefusesArchiveOrgForeignPath(): void
+    {
+        $url = 'https://archive.org/details/some-book/image.bin';
+        $fetched = [];
+        $api = $this->apiWithPoisonedListing($url, $fetched);
+
+        $this->assertNull($api->getFrontCover(self::REQUESTED_MBID));
+        $this->assertNotContains($url, $fetched, 'A refused image URL must never be dialed.');
+    }
+
+    /**
+     * A well-formed archive.org mbid item that belongs to ANOTHER release is
+     * refused: the path is matched against the requested release MBID, not
+     * merely against the /download/mbid-* shape.
+     */
+    public function testRefusesArchiveOrgMismatchedMbidItem(): void
+    {
+        $url = 'https://archive.org/download/mbid-' . self::OTHER_MBID . '/image.bin';
+        $fetched = [];
+        $api = $this->apiWithPoisonedListing($url, $fetched);
+
+        $this->assertNull($api->getFrontCover(self::REQUESTED_MBID));
+        $this->assertNotContains($url, $fetched);
+    }
+
+    /**
+     * The bare item root without the trailing path separator is refused —
+     * trust extends to files UNDER the item directory only.
+     */
+    public function testRefusesArchiveOrgItemRootWithoutTrailingSlash(): void
+    {
+        $url = 'https://archive.org/download/mbid-' . self::REQUESTED_MBID;
+        $fetched = [];
+        $api = $this->apiWithPoisonedListing($url, $fetched);
+
+        $this->assertNull($api->getFrontCover(self::REQUESTED_MBID));
+        $this->assertNotContains($url, $fetched);
+    }
+
+    /**
+     * Lookalike hosts hanging .evil.example off the archive.org suffix stay
+     * outside the trust (same law as the coverart lookalike test above).
+     */
+    public function testRefusesArchiveOrgLookalikeHost(): void
+    {
+        $url = 'https://archive.org.evil.example/download/mbid-' . self::REQUESTED_MBID . '/image.bin';
+        $fetched = [];
+        $api = $this->apiWithPoisonedListing($url, $fetched);
+
+        $this->assertNull($api->getFrontCover(self::REQUESTED_MBID));
+        $this->assertNotContains($url, $fetched);
+    }
+
+    /**
+     * evil.com carrying the EXACT mbid-bound path is still refused — the
+     * path shape only counts inside the archive.org trust leg.
+     */
+    public function testRefusesForeignHostEvenOnMbidBoundPath(): void
+    {
+        $url = 'https://evil.com/download/mbid-' . self::REQUESTED_MBID . '/image.bin';
+        $fetched = [];
+        $api = $this->apiWithPoisonedListing($url, $fetched);
+
+        $this->assertNull($api->getFrontCover(self::REQUESTED_MBID));
+        $this->assertNotContains($url, $fetched);
+    }
+
+    /**
+     * MBIDs are hexadecimal and archive.org item slugs are case-folded, so
+     * the path match is case-insensitive: an uppercase spelling of the
+     * requested item is the same trusted directory.
+     */
+    public function testAcceptsUppercaseSpellingOfRequestedItem(): void
+    {
+        $fetched = [];
+        $api = $this->apiWithPoisonedListing(
+            'https://archive.org/download/mbid-' . strtoupper(self::REQUESTED_MBID) . '/image.bin',
+            $fetched
+        );
+
+        $this->assertNotNull($api->getFrontCover(self::REQUESTED_MBID));
     }
 }
