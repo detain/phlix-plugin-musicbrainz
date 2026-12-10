@@ -65,6 +65,41 @@ rebuilt, so toggle or delay changes take effect after you disable and re-enable 
 plugin (or restart the server). Enrichment already in flight may finish with the old
 settings; queued-but-not-yet-drained items are dropped when the plugin is disabled.
 
+## Stored Metadata
+
+A successful enrichment writes a `musicbrainz` object into the item's
+`metadata_json` (merged alongside other metadata namespaces the host stores).
+Every key below was cross-checked against `MusicBrainzPlugin::persist()` and
+the parsers in `src/MetadataEnricher.php`.
+
+- `artist` — the artist profile: `mbid`, `name`, `sort_name`, `type`,
+  `country`, `begin_date`, `end_date`, `ended`, `begin_area`, `end_area`,
+  `disambiguation`, `aliases`, `tags`, `genres`.
+- `album` — the release profile: `mbid`, `title`, `date`, `country`,
+  `barcode`, `label`, `catalog_number`, `media_format`, `asin`, plus the
+  release-credit fields `artist_mbid`, `artist_name`, `artist_credits` and
+  `artist_credit_display`.
+- `tracks` — the matched recording as ONE flat record (`mbid`, `title`,
+  `duration_ms`, `position`, `number`, `isrc`, `artist_mbid`, `artist_name`,
+  `artist_credits`, `artist_credit_display`). The plural key is a legacy
+  misnomer kept for compatibility: it never holds a list.
+- `album_art` — a boolean presence marker meaning cover art was found via the
+  Cover Art Archive. No image bytes are stored.
+
+Field semantics: string values are scrubbed of control characters and
+length-capped; a field the lookup did not carry is stored as `null`, and list
+fields that came back empty stay `[]`. `duration_ms` is MusicBrainz
+milliseconds, while the host's top-level `metadata.duration` is seconds — the
+`_ms` suffix is the unit contract, do not mix the two. `date` may be partial
+(`YYYY` or `YYYY-MM`), because that is how MusicBrainz publishes release
+dates.
+
+Writes merge, never clobber: `persist()` re-reads the fresh row before each
+update, carries a previously stored section forward when a later enrichment
+returns that section empty, and treats `album_art` as monotone — once a
+successful lookup marks it `true`, a later miss does not unset it. A section
+that never had data remains `[]`.
+
 ## API Rate Limiting
 
 MusicBrainz requires **no more than 1 request per second**. This plugin enforces
