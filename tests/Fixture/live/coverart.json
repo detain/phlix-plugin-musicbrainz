@@ -1,0 +1,35 @@
+{
+  "images": [
+    {
+      "id": "b0199582-c353-4a57-b39a-791dbf9e9c1c",
+      "approved": true,
+      "back": false,
+      "front": true,
+      "comment": "",
+      "types": [
+        "Front cover"
+      ],
+      "image": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f.png",
+      "thumbnails": {
+        "250": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f/250.png",
+        "500": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f/500.png",
+        "small": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f/small.png",
+        "large": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f/large.png"
+      }
+    },
+    {
+      "id": "e5e6c5c2-1a2b-3c4d-5e6f-708192a3b4c5",
+      "approved": true,
+      "back": true,
+      "front": false,
+      "types": [
+        "Back cover"
+      ],
+      "image": "attachment/e5e6c5c2-1a2b-3c4d-5e6f-708192a3b4c5.png",
+      "thumbnails": {
+        "small": "attachment/e5e6c5c2-1a2b-3c4d-5e6f-708192a3b4c5/small.png"
+      }
+    }
+  ],
+  "release": "b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1"
+}

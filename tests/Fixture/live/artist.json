@@ -1,0 +1,57 @@
+{
+  "id": "f27ec819-2610-4f3e-8d96-7c644dc40c1f",
+  "score": 100,
+  "name": "Harbor Lights",
+  "sort-name": "Harbor Lights",
+  "type": "Group",
+  "gender": null,
+  "country": "US",
+  "disambiguation": "",
+  "life-span": {
+    "begin": "2014-02-14",
+    "end": null,
+    "ended": false
+  },
+  "area": {
+    "id": "a9f2e8c1-7b3d-4e5f-8a1c-2b3c4d5e6f70",
+    "name": "Portland",
+    "sort-name": "Portland",
+    "type": "City"
+  },
+  "begin-area": {
+    "id": "a9f2e8c1-7b3d-4e5f-8a1c-2b3c4d5e6f70",
+    "name": "Portland",
+    "sort-name": "Portland",
+    "type": "City"
+  },
+  "end-area": null,
+  "aliases": [
+    {
+      "name": "The Harbor Lights",
+      "sort-name": "Harbor Lights, The",
+      "type": "Legal name",
+      "locale": "en",
+      "primary": true,
+      "begin-date": null,
+      "end-date": null
+    }
+  ],
+  "tags": [
+    {
+      "count": 7,
+      "name": "indie folk"
+    },
+    {
+      "count": 4,
+      "name": "chamber pop"
+    }
+  ],
+  "genres": [
+    {
+      "id": "1c3f4a5e-6b7c-8d9e-0f1a-2b3c4d5e6f70",
+      "name": "indie folk",
+      "color": null
+    }
+  ],
+  "relations": []
+}

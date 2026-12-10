@@ -1,0 +1,69 @@
+{
+  "created": "2026-11-20T14:03:11.942Z",
+  "count": 1,
+  "offset": 0,
+  "query": "recording:\"northbound ferry\" AND artist:\"harbor lights\"",
+  "recordings": [
+    {
+      "id": "8f8c3b2a-1d4e-4f5a-9b6c-7d8e9f0a1b2c",
+      "score": 97,
+      "title": "Northbound Ferry",
+      "length": 246373,
+      "disambiguation": "2019 remaster",
+      "first-release-date": "2019-04-12",
+      "isrcs": [
+        "USLG12345678",
+        "GBAB12345678"
+      ],
+      "artist-credit": [
+        {
+          "artist": {
+            "id": "f27ec819-2610-4f3e-8d96-7c644dc40c1f",
+            "name": "Harbor Lights",
+            "sort-name": "Harbor Lights",
+            "type": "Group",
+            "gender": null,
+            "country": "US",
+            "area": {
+              "id": "a9f2e8c1-7b3d-4e5f-8a1c-2b3c4d5e6f70",
+              "name": "Portland",
+              "sort-name": "Portland",
+              "type": "City",
+              "iso-3166-1-codes": [
+                "US"
+              ]
+            }
+          },
+          "joinphrase": " feat. ",
+          "name": "Harbor Lights"
+        },
+        {
+          "artist": {
+            "id": "6c80d9c9-3c1f-4b1c-9b1a-2e3d4c5b6a79",
+            "name": "Marlow Jane",
+            "sort-name": "Jane, Marlow",
+            "type": "Person",
+            "gender": "Female",
+            "country": "US"
+          },
+          "joinphrase": "",
+          "name": "Marlow Jane"
+        }
+      ],
+      "releases": [
+        {
+          "id": "b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1",
+          "status": "Official",
+          "date": "2019-04-12",
+          "country": "US"
+        }
+      ],
+      "tag-list": [
+        {
+          "count": 3,
+          "name": "indie folk"
+        }
+      ]
+    }
+  ]
+}

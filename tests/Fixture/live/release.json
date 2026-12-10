@@ -1,0 +1,107 @@
+{
+  "id": "b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1",
+  "score": 100,
+  "title": "Slack Water",
+  "date": "2019-04-12",
+  "country": "US",
+  "status": "Official",
+  "barcode": "0123456789012",
+  "asin": "B01MTG72QQ",
+  "disambiguation": "deluxe edition",
+  "release-group": {
+    "id": "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9",
+    "type": "Album",
+    "title": "Slack Water",
+    "primary-type": "Album"
+  },
+  "artist-credit": [
+    {
+      "artist": {
+        "id": "f27ec819-2610-4f3e-8d96-7c644dc40c1f",
+        "name": "Harbor Lights",
+        "sort-name": "Harbor Lights",
+        "type": "Group",
+        "gender": null,
+        "country": "US",
+        "area": {
+          "id": "a9f2e8c1-7b3d-4e5f-8a1c-2b3c4d5e6f70",
+          "name": "Portland",
+          "sort-name": "Portland",
+          "type": "City",
+          "iso-3166-1-codes": [
+            "US"
+          ]
+        }
+      },
+      "joinphrase": " feat. ",
+      "name": "Harbor Lights"
+    },
+    {
+      "artist": {
+        "id": "6c80d9c9-3c1f-4b1c-9b1a-2e3d4c5b6a79",
+        "name": "Marlow Jane",
+        "sort-name": "Jane, Marlow",
+        "type": "Person",
+        "gender": "Female",
+        "country": "US"
+      },
+      "joinphrase": "",
+      "name": "Marlow Jane"
+    }
+  ],
+  "label-info": [
+    {
+      "catalog-number": "SLACK-013",
+      "label": {
+        "id": "2e0e9e40-b9b0-4bd1-9a3f-4f4e4d4c4b4a",
+        "name": "Slackwater Records",
+        "sort-name": "Slackwater Records",
+        "type": "Original Production",
+        "label-code": 4321
+      }
+    }
+  ],
+  "media": [
+    {
+      "position": 1,
+      "format": "CD",
+      "disc-count": 1,
+      "track-count": 1,
+      "title": "Disc One",
+      "tracks": [
+        {
+          "id": "8f8c3b2a-1d4e-4f5a-9b6c-7d8e9f0a1b2c",
+          "position": 1,
+          "number": "1",
+          "title": "Northbound Ferry",
+          "length": 246373
+        }
+      ]
+    },
+    {
+      "position": 2,
+      "format": "",
+      "track-count": 1,
+      "tracks": [
+        {
+          "id": "c9c8c7c6-5b4a-3928-1716-151413121110",
+          "position": 2,
+          "number": "2",
+          "title": "Ebb Tide",
+          "length": 198000
+        }
+      ]
+    }
+  ],
+  "text-representation": {
+    "language": "eng",
+    "script": "Latn"
+  },
+  "relations": [
+    {
+      "type": "part-of",
+      "target": "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9",
+      "direction": "forward"
+    }
+  ]
+}
