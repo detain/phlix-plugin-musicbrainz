@@ -98,7 +98,7 @@ final class PluginManifestReadmeMirrorTest extends TestCase
         $description = (string)($this->manifestSettings()['rate_limit_delay']['description'] ?? '');
 
         $this->assertStringContainsString(
-            'fall back to the 1100 default',
+            'fall back to the 1100 ms default',
             $description,
             'The manifest must state the non-integer/<=0 fallback the settings layer actually performs.'
         );
