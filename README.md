@@ -40,6 +40,9 @@ https://github.com/detain/phlix-plugin-musicbrainz
 php bin/phlix plugin:install https://github.com/detain/phlix-plugin-musicbrainz
 ```
 
+Installing does not activate the plugin: toggle **Enable MusicBrainz** (default
+off) in its settings before expecting any enrichment.
+
 ## Settings
 
 All settings are optional — MusicBrainz is an open service, so no API key is required.
