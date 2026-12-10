@@ -40,7 +40,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Enable auto-enrichment",
-            "description": "Automatically enrich music items as they are scanned. Enrichment runs through a throttled queue (one item per rate-limit interval, up to 10000 waiting), so large scans fill in gradually. Optional; default on."
+            "description": "Automatically enrich music items as they are scanned. Enrichment runs through a throttled in-memory queue (one item per rate-limit interval, up to 10000 waiting), so large scans fill in gradually over the following intervals. The queue is not persisted: items still waiting when the plugin is disabled or the server restarts are dropped and are not retried. Optional; default on."
         },
         "fetch_album_art": {
             "type": "boolean",
