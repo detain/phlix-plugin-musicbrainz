@@ -7,7 +7,7 @@
     "homepage": "https://github.com/detain/phlix-plugin-musicbrainz",
     "require": {
         "php": ">=8.3",
-        "detain/phlix-shared": "^0.54.0",
+        "detain/phlix-shared": "^0.59.0",
         "ext-curl": "*",
         "ext-mbstring": "*",
         "psr/container": "^1.1 || ^2.0",
