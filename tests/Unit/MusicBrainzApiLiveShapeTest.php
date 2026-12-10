@@ -133,7 +133,9 @@ final class MusicBrainzApiLiveShapeTest extends TestCase
         $this->assertStringNotContainsString(
             '"media-format"',
             $releaseBody,
-            'Tripwire: the golden models the live shape, which never carries the flat legacy key.'
+            'Tripwire: the golden models the live shape, which never carries the flat legacy key '
+                . '(the parser keeps a separate hand-pinned fallback arm for that legacy shape — '
+                . 'MediaFormatTest legacy-fixture coverage; retention rationale in the lane register).'
         );
         $decoded = json_decode($releaseBody, true);
         $this->assertIsArray($decoded);
@@ -160,7 +162,7 @@ final class MusicBrainzApiLiveShapeTest extends TestCase
         $this->assertSame(
             'CD',
             $album['media_format'],
-            'First non-empty media[].format wins; the empty second row must not shadow it.'
+            'First non-empty media[].format wins; the format-less second row must not shadow it.'
         );
         $this->assertSame('Harbor Lights feat. Marlow Jane', $album['artist_credit_display']);
     }
