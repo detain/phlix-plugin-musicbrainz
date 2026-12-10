@@ -8,12 +8,11 @@ parameters:
         # composer dependencies (phlix-server's library model + the resident
         # Workerman HTTP client). PHPStan analyzes them through the same
         # verbatim-shape stubs the runtime guards hide behind, which keeps the
-        # whole of src/ at level 9 with zero baseline entries
-        # (M-MUSICBRAINZ-21, myanimelist-plugin model).
+        # whole of src/ at level 9 with no ignoreErrors and no baseline file.
         - tests/Stub/PhlixMediaItem.php
         - tests/Stub/PhlixItemRepository.php
         - tests/Stub/WorkermanHttpClient.php
-        # Venue read for the phlix-musicbrainz-001 transport gate: the plugin
+        # Venue read for the transport gate: the plugin
         # string-compares Workerman\Worker::$eventLoopClass behind a
         # class_exists() guard; same verbatim-shape stub law.
         - tests/Stub/WorkermanWorker.php

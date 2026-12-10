@@ -70,15 +70,25 @@ php scripts/security-audit-check.php
 
 Dev toolchain: PHPUnit 12 (attribute-based `#[DataProvider]`; PHPUnit 13 needs PHP 8.4+, above the PHP 8.3 floor), PHPStan 2.3, PHP_CodeSniffer 4. CI runs PHP 8.3, 8.4 and 8.5.
 
-Requirements: PHP >= 8.3 with `ext-curl` (declared in `composer.json`) — curl
-is the documented CLI/test fallback transport only; inside the resident
-Workerman server process the plugin uses the host's `Workerman\Http\Client`
-instead (soft dependency, `class_exists`-guarded). Host-supplied classes the
-plugin talks to through the DI container (`Phlix\Media\Library\*`,
-`Workerman\Http\Client`, `Workerman\Timer`) are deliberately not composer
-dependencies; PHPStan resolves them through verbatim-shape stubs under
-`tests/Stub/` wired via `bootstrapFiles`, so the level 9 gate runs clean with
-no `ignoreErrors` and no baseline file (M-MUSICBRAINZ-10/21).
+Requirements:
+
+- PHP >= 8.3 (the `php` requirement in `composer.json`).
+- `ext-curl` and `ext-mbstring`, both declared in `composer.json`. curl is
+  the documented CLI/test fallback transport only; inside the resident
+  Workerman server process the plugin uses the host's `Workerman\Http\Client`
+  instead (soft dependency, `class_exists`-guarded).
+- Host-supplied classes the plugin talks to through the DI container
+  (`Phlix\Media\Library\ItemRepository`, `Phlix\Media\Library\MediaItem`, the
+  resident `Workerman\Http\Client` and `Workerman\Worker` shape) are
+  deliberately not composer dependencies; PHPStan resolves them through the
+  verbatim-shape stubs under `tests/Stub/` (`PhlixItemRepository.php`,
+  `PhlixMediaItem.php`, `WorkermanHttpClient.php`, `WorkermanWorker.php`)
+  wired via `bootstrapFiles` in `phpstan.neon`, so the level 9 gate runs clean
+  with no `ignoreErrors` and no baseline file.
+- `Workerman\Timer` is the one host class that is deliberately not stubbed:
+  both queue-drain call sites in `MusicBrainzPlugin` arm and disarm the timer
+  behind `class_exists` guards, so it is only ever touched when the host
+  actually provides it.
 
 The entry class is `Phlix\Plugin\MusicBrainz\MusicBrainzPlugin` (implements
 `Phlix\Shared\Plugin\LifecycleInterface` and
