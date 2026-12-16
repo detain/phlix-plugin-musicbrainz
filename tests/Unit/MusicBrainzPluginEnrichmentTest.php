@@ -130,20 +130,16 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
         $ref = new \ReflectionObject($plugin);
 
         $apiProp = $ref->getProperty('api');
-        $apiProp->setAccessible(true);
         $apiProp->setValue($plugin, $api);
 
         $settingsProp = $ref->getProperty('settings');
-        $settingsProp->setAccessible(true);
         $settings = $settingsProp->getValue($plugin);
 
         $loggerProp = $ref->getProperty('logger');
-        $loggerProp->setAccessible(true);
         $logger = $loggerProp->getValue($plugin);
         $logger = $logger instanceof LoggerInterface ? $logger : new NullLogger();
 
         $enrProp = $ref->getProperty('enricher');
-        $enrProp->setAccessible(true);
         $enrProp->setValue($plugin, new MetadataEnricher($api, $settings, $logger));
     }
 
@@ -487,7 +483,6 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
     private function queueOf(MusicBrainzPlugin $plugin): EnrichmentQueue
     {
         $prop = (new \ReflectionObject($plugin))->getProperty('queue');
-        $prop->setAccessible(true);
 
         return $prop->getValue($plugin);
     }
@@ -504,7 +499,6 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
         }, $window);
 
         $prop = (new \ReflectionObject($plugin))->getProperty('queue');
-        $prop->setAccessible(true);
         $prop->setValue($plugin, $queue);
 
         return $queue;

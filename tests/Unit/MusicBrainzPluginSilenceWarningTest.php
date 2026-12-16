@@ -67,7 +67,6 @@ final class MusicBrainzPluginSilenceWarningTest extends TestCase
         $plugin->configure(['enabled' => true, 'user_agent' => 'T/1.0 (https://example.com/c)']);
 
         $prop = new \ReflectionProperty($plugin, 'queue');
-        $prop->setAccessible(true);
         $prop->setValue($plugin, new EnrichmentQueue(1.0, 2));
 
         foreach (['a', 'b', 'c', 'd'] as $id) {
@@ -86,7 +85,6 @@ final class MusicBrainzPluginSilenceWarningTest extends TestCase
         $plugin->configure(['enabled' => true, 'user_agent' => 'T/1.0 (https://example.com/c)']);
 
         $prop = new \ReflectionProperty($plugin, 'queue');
-        $prop->setAccessible(true);
         $prop->setValue($plugin, new EnrichmentQueue(1.0, 2));
 
         foreach (['a', 'b', 'a', 'b'] as $id) {

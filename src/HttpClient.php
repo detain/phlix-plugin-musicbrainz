@@ -851,7 +851,6 @@ final class HttpClient implements HttpClientInterface
 
         $response = curl_exec($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
 
         if ($tooLarge) {
             return HttpResponse::contentTooLarge();

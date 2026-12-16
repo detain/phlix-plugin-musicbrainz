@@ -29,7 +29,6 @@ final class MusicBrainzPluginConfigureBacklogTest extends TestCase
     private function queueOf(MusicBrainzPlugin $plugin): EnrichmentQueue
     {
         $property = (new ReflectionObject($plugin))->getProperty('queue');
-        $property->setAccessible(true);
 
         /** @var EnrichmentQueue $queue */
         $queue = $property->getValue($plugin);

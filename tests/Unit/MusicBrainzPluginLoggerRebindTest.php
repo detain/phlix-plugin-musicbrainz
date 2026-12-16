@@ -114,7 +114,6 @@ final class MusicBrainzPluginLoggerRebindTest extends TestCase
     private function privateProp(object $owner, string $name): mixed
     {
         $property = (new ReflectionObject($owner))->getProperty($name);
-        $property->setAccessible(true);
 
         return $property->getValue($owner);
     }

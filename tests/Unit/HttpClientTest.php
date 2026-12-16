@@ -383,7 +383,6 @@ final class HttpClientTest extends TestCase
     public function testArchiveOrgIsAdmittedOnlyOnItemDownloadShape(): void
     {
         $gate = new \ReflectionMethod(HttpClient::class, 'isAllowedTarget');
-        $gate->setAccessible(true);
         $transport = new HttpClient(5);
 
         $mbidItem = 'https://archive.org/download/mbid-0a0b0c0d-0e0f-40a1-8b2c-3d4e5f607182/'
@@ -474,7 +473,6 @@ final class HttpClientTest extends TestCase
     public function testTransportFenceOnSharedProbeList(): void
     {
         $gate = new \ReflectionMethod(HttpClient::class, 'isAllowedTarget');
-        $gate->setAccessible(true);
         $transport = new HttpClient(5);
 
         foreach (self::FENCE_PROBE_CASES as [$url, $expected]) {

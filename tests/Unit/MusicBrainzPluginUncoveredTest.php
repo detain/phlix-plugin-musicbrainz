@@ -41,7 +41,6 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
         // Use reflection to set the itemRepository to a mock ItemRepository
         $reflection = new \ReflectionClass($plugin);
         $property = $reflection->getProperty('itemRepository');
-        $property->setAccessible(true);
 
         // Create a mock ItemRepository
         $mockRepo = $this->createStub(\Phlix\Media\Library\ItemRepository::class);
@@ -204,7 +203,6 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
         // Use reflection to ensure itemRepository is null
         $reflection = new \ReflectionClass($plugin);
         $property = $reflection->getProperty('itemRepository');
-        $property->setAccessible(true);
         $property->setValue($plugin, null);
 
         $result = $plugin->enrichItem('some-item');
@@ -223,7 +221,6 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
         // Use reflection to set a mock item repository that returns a non-music item
         $reflection = new \ReflectionClass($plugin);
         $property = $reflection->getProperty('itemRepository');
-        $property->setAccessible(true);
 
         $mockRepo = $this->createStub(\Phlix\Media\Library\ItemRepository::class);
         $mockRepo->method('findById')->willReturn([
@@ -250,7 +247,6 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
 
         $reflection = new \ReflectionClass($plugin);
         $property = $reflection->getProperty('itemRepository');
-        $property->setAccessible(true);
 
         $mockRepo = $this->createStub(\Phlix\Media\Library\ItemRepository::class);
         $mockRepo->method('findById')->willReturn([
@@ -322,7 +318,6 @@ final class MusicBrainzPluginUncoveredTest extends TestCase
             }
         );
         $flagProperty = (new \ReflectionObject($plugin))->getProperty('drainTimerStarted');
-        $flagProperty->setAccessible(true);
 
         $plugin->onMediaItemAdded(new MediaItemAdded(
             mediaItemId: 'item-1',

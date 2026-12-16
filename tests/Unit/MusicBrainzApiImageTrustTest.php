@@ -281,7 +281,6 @@ final class MusicBrainzApiImageTrustTest extends TestCase
     public function testCoverArtFenceMatchesSharedProbeList(): void
     {
         $gate = new \ReflectionMethod(MusicBrainzApi::class, 'isSafeCoverArtUrl');
-        $gate->setAccessible(true);
 
         foreach (HttpClientTest::FENCE_PROBE_CASES as [$url, $expected]) {
             $this->assertSame(

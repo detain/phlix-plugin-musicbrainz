@@ -81,11 +81,9 @@ final class MusicBrainzPluginDisableTest extends TestCase
         $mirror = new ReflectionObject($plugin);
 
         $idProperty = $mirror->getProperty('drainTimerId');
-        $idProperty->setAccessible(true);
         $idProperty->setValue($plugin, 42);
 
         $flagProperty = $mirror->getProperty('drainTimerStarted');
-        $flagProperty->setAccessible(true);
         $flagProperty->setValue($plugin, true);
 
         $plugin->onDisable();
@@ -100,10 +98,8 @@ final class MusicBrainzPluginDisableTest extends TestCase
         $mirror = new ReflectionObject($plugin);
 
         $idProperty = $mirror->getProperty('drainTimerId');
-        $idProperty->setAccessible(true);
         $idProperty->setValue($plugin, 42);
         $flagProperty = $mirror->getProperty('drainTimerStarted');
-        $flagProperty->setAccessible(true);
         $flagProperty->setValue($plugin, true);
 
         // MBS-11: configure() deletes the old-interval timer and re-adds at
@@ -140,7 +136,6 @@ final class MusicBrainzPluginDisableTest extends TestCase
     private function drainTimerArmed(MusicBrainzPlugin $plugin): bool
     {
         $property = (new ReflectionObject($plugin))->getProperty('drainTimerStarted');
-        $property->setAccessible(true);
 
         return (bool) $property->getValue($plugin);
     }
@@ -148,7 +143,6 @@ final class MusicBrainzPluginDisableTest extends TestCase
     private function drainTimerIdOf(MusicBrainzPlugin $plugin): ?int
     {
         $property = (new ReflectionObject($plugin))->getProperty('drainTimerId');
-        $property->setAccessible(true);
 
         /** @var ?int $id */
         $id = $property->getValue($plugin);
@@ -283,10 +277,8 @@ final class MusicBrainzPluginDisableTest extends TestCase
         // Simulate the armed-but-idle state a live timer would face.
         $mirror = new ReflectionObject($plugin);
         $idProperty = $mirror->getProperty('drainTimerId');
-        $idProperty->setAccessible(true);
         $idProperty->setValue($plugin, 13);
         $flagProperty = $mirror->getProperty('drainTimerStarted');
-        $flagProperty->setAccessible(true);
         $flagProperty->setValue($plugin, true);
 
         self::assertFalse($plugin->drainOne(), 'Nothing was pending to dispatch.');
