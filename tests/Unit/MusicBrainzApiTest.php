@@ -899,7 +899,15 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertSame('recordings+release-rels', $captured->inc);
     }
 
-    public function testGetRecordingDefaultIncMatchesLookupVocabulary(): void
+    /**
+     * musicbrainz-041: the shipped recording default used to carry the
+     * artist-rels+releases vocabulary — nothing in the plugin reads it, and
+     * `inc=releases` embeds the recording's full release roster. The default
+     * is now the BASE ws/2 recording shape and the request ships no `inc`
+     * key at all (the getRelease law of phlix-musicbrainz-014, applied to the
+     * sibling leg).
+     */
+    public function testGetRecordingDefaultShipsNoIncludeVocabulary(): void
     {
         $captured = new class implements HttpClientInterface {
             public ?string $inc = null;
@@ -914,7 +922,107 @@ final class MusicBrainzApiTest extends TestCase
         $api = new MusicBrainzApi($captured, 'Test/1.0 (test@example.com)', 0);
         $api->getRecording('54736453-1283-7eb6-02ab-1bae8501ee4c');
 
+        $this->assertNull(
+            $captured->inc,
+            'the default recording lookup must not ship the unread inc vocabulary.'
+        );
+    }
+
+    /**
+     * The opt-in leg of the same law (musicbrainz-041): a caller that DOES
+     * pass includes still gets them on the wire — only the unread default
+     * was dropped.
+     */
+    public function testGetRecordingExplicitIncStillShipsTheVocabulary(): void
+    {
+        $captured = new class implements HttpClientInterface {
+            public ?string $inc = null;
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->inc = isset($query['inc']) ? (string) $query['inc'] : null;
+                return HttpResponse::fromBody(is_string(json_encode(['id' => '54736453-1283-7eb6-02ab-1bae8501ee4c'])) ? (string)json_encode(['id' => '54736453-1283-7eb6-02ab-1bae8501ee4c']) : null);
+            }
+        };
+
+        $api = new MusicBrainzApi($captured, 'Test/1.0 (test@example.com)', 0);
+        $api->getRecording('54736453-1283-7eb6-02ab-1bae8501ee4c', ['artist-rels', 'releases']);
+
         $this->assertSame('artist-rels+releases', $captured->inc);
+    }
+
+    /**
+     * musicbrainz-041, the consequence the finding names: the roster default
+     * serialized past RESULT_MEMO_MAX_ENTRY_BYTES, so the memo declined
+     * retention while the fetch cost stood — the repeat re-paid. The narrowed
+     * default is a small enough verdict to be RETAINED, so the second lookup
+     * is free: the economy is the memo working as designed, not merely a
+     * smaller body.
+     */
+    public function testNarrowedRecordingDefaultIsRetainedByTheMemo(): void
+    {
+        $mbid = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $client = new class ($mbid) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function __construct(private readonly string $mbid)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $this->mbid,
+                    'title' => 'Memoized Recording',
+                    'length' => 200000,
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $first = $api->getRecording($mbid);
+        $second = $api->getRecording($mbid);
+
+        $this->assertNotNull($first);
+        $this->assertSame($first, $second, 'The second lookup must serve the identical verdict.');
+        $this->assertCount(1, $client->urls, 'A retained base-shape verdict costs ZERO HTTP on the repeat.');
+        $this->assertArrayHasKey('recording|' . $mbid . '|', $this->resultMemoStore(), 'The empty vocabulary is its own memo key.');
+    }
+
+    /**
+     * musicbrainz-044: the deliberate-scope half of the search-memo law. A
+     * search verdict is keyed over a corpus MusicBrainz grows hourly, so
+     * retaining it would fossilize the ranking the enrichment chain picks
+     * its best match from. Identical queries therefore RE-PAY the transport
+     * inside the window and write nothing to the result memo — pinned in the
+     * chosen direction so the asymmetry cannot drift silently.
+     */
+    public function testSearchLegsDeliberatelyBypassTheResultMemo(): void
+    {
+        $client = new class implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode(['artists' => [['id' => '54736453-1283-7eb6-02ab-1bae8501ee4c']]]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $first = $api->searchArtists('Nirvana');
+        $second = $api->searchArtists('Nirvana');
+        $api->searchReleases('Nevermind');
+        $api->searchRecordings('Lithium');
+
+        $this->assertSame($first, $second, 'A repeat search still answers, it is merely not free.');
+        $this->assertCount(4, $client->urls, 'Every repeated search leg re-pays its slot — no result memo.');
+        $this->assertSame([], $this->resultMemoStore(), 'Search verdicts never enter the result memo.');
     }
 
     public function testRateLimitingDelaysSubsequentCalls(): void

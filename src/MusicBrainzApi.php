@@ -167,6 +167,20 @@ final class MusicBrainzApi
      * law's style (count FIFO + per-entry + aggregate byte ceilings); the
      * staleness window matches the negative memo's re-probe cadence, which
      * is the estate's accepted age for "this entity is stable".
+     *
+     * Scope law (musicbrainz-044): the SEARCH legs (searchArtists/
+     * searchReleases/searchRecordings) deliberately BYPASS this memo. An
+     * entity lookup is keyed by an immutable MBID, so its verdict is stable
+     * for the window; a search verdict is keyed by (endpoint, query, limit)
+     * over a corpus MusicBrainz grows hourly, so a retained list fossilizes
+     * the ranking — a new release or a corrected alias stays invisible to
+     * that query for the full TTL, and the enrichment chain picks its best
+     * match from exactly that ordering. The accepted cost is the repeated
+     * scan: an identical query inside the window re-dials and re-pays its
+     * pacing slot, softened only by the layers below (the ETag memo turns
+     * the re-dial into a header-only 304 and the negative memo already
+     * short-circuits a 404). Pinned by
+     * MusicBrainzApiTest::testSearchLegsDeliberatelyBypassTheResultMemo.
      */
     private const RESULT_MEMO_SIZE = 256;
 
@@ -957,6 +971,19 @@ final class MusicBrainzApi
     /**
      * Get detailed recording information by MusicBrainz ID.
      *
+     * Fetch-surface economy (musicbrainz-041): the shipped default used to
+     * carry ['artist-rels', 'releases'] — a vocabulary nothing in the plugin
+     * reads, exactly the shape getRelease had before phlix-musicbrainz-014
+     * narrowed it. `inc=releases` embeds the recording's full release roster
+     * and `inc=artist-rels` its relation set, so default payloads routinely
+     * serialize past RESULT_MEMO_MAX_ENTRY_BYTES: the result memo DECLINES
+     * retention while the fetch cost still stands, and every default lookup
+     * pays a slot for a roster nobody asks for. The default is now the BASE
+     * ws/2 recording shape, and an empty include vocabulary ships no `inc`
+     * key at all; a caller that genuinely wants the extras passes them
+     * explicitly. The result memo keys the FINAL leg set, so a different
+     * vocabulary is a different verdict (S-09 law).
+     *
      * @param string $mbid MusicBrainz recording ID
      * @param array<string> $inc Additional includes (artist-rels, releases, etc.)
      *
@@ -969,22 +996,25 @@ final class MusicBrainzApi
      *   top-level `id` is not the requested MBID is declined, never memoized
      *   (musicbrainz-038).
      */
-    public function getRecording(string $mbid, array $inc = ['artist-rels', 'releases']): ?array
+    public function getRecording(string $mbid, array $inc = []): ?array
     {
         if (!$this->acceptMbid('recording', $mbid)) {
             return null;
         }
 
-        $memoKey = 'recording|' . $mbid . '|' . implode('+', $inc);
+        $query = ['fmt' => 'json'];
+        $vocabulary = implode('+', $inc);
+        if ($vocabulary !== '') {
+            $query['inc'] = $vocabulary;
+        }
+
+        $memoKey = 'recording|' . $mbid . '|' . $vocabulary;
         $memo = $this->resultMemoRead($memoKey);
         if ($memo !== null) {
             return $memo;
         }
 
-        $response = $this->get("/recording/{$mbid}", [
-            'fmt' => 'json',
-            'inc' => implode('+', $inc),
-        ]);
+        $response = $this->get("/recording/{$mbid}", $query);
 
         if (!self::hasMatchingEntityId($response, $mbid)) {
             return null;
