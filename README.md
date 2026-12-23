@@ -123,7 +123,7 @@ vendor/bin/phpcs src --standard=PSR12
 php scripts/security-audit-check.php
 ```
 
-Dev toolchain: PHPUnit 12 (attribute-based `#[DataProvider]`; PHPUnit 13 needs PHP 8.4+, above the PHP 8.3 floor), PHPStan 2.3, PHP_CodeSniffer 4. CI runs PHP 8.3, 8.4 and 8.5.
+Dev toolchain (locked figure, then the caret `composer.json` declares): PHPUnit 12.5 (`^12.5`; attribute-based `#[DataProvider]`; PHPUnit 13 needs PHP 8.4+, above the PHP 8.3 floor), PHPStan 2.4 (`^2.3`), PHP_CodeSniffer 4.0.4 (`^4.0`). CI runs PHP 8.3, 8.4 and 8.5.
 
 Requirements:
 
