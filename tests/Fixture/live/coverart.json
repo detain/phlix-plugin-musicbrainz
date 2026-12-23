@@ -1,35 +1,59 @@
 {
   "images": [
     {
-      "id": "b0199582-c353-4a57-b39a-791dbf9e9c1c",
+      "id": "1286846550",
       "approved": true,
       "back": false,
       "front": true,
       "comment": "",
+      "edit": 14171920,
       "types": [
-        "Front cover"
+        "Front"
       ],
-      "image": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f.png",
+      "image": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1286846550.jpg",
       "thumbnails": {
-        "250": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f/250.png",
-        "500": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f/500.png",
-        "small": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f/small.png",
-        "large": "attachment/9828af3d-55e4-4b2a-9b1d-6f3a1c2d3e4f/large.png"
+        "250": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1286846550-250.jpg",
+        "500": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1286846550-500.jpg",
+        "1200": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1286846550-1200.jpg",
+        "small": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1286846550-250.jpg",
+        "large": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1286846550-500.jpg"
       }
     },
     {
-      "id": "e5e6c5c2-1a2b-3c4d-5e6f-708192a3b4c5",
+      "id": "2044113377",
+      "approved": false,
+      "back": false,
+      "front": false,
+      "comment": "remastered edition",
+      "edit": 15203341,
+      "types": [
+        "Primary"
+      ],
+      "image": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-2044113377.jpg",
+      "thumbnails": {
+        "250": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-2044113377-250.jpg",
+        "500": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-2044113377-500.jpg"
+      }
+    },
+    {
+      "id": "1700004242",
       "approved": true,
       "back": true,
       "front": false,
+      "comment": "",
+      "edit": 14171921,
       "types": [
-        "Back cover"
+        "Back"
       ],
-      "image": "attachment/e5e6c5c2-1a2b-3c4d-5e6f-708192a3b4c5.png",
+      "image": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1700004242.jpg",
       "thumbnails": {
-        "small": "attachment/e5e6c5c2-1a2b-3c4d-5e6f-708192a3b4c5/small.png"
+        "250": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1700004242-250.jpg",
+        "500": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1700004242-500.jpg",
+        "small": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1700004242-250.jpg",
+        "large": "https://archive.org/download/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1/mbid-b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1-1700004242-500.jpg"
       }
     }
   ],
-  "release": "b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1"
+  "release": "b312f914-3d4c-4b9f-9a9d-3a1d9f68a4b1",
+  "release-group": "5c7c6b3a-8b2f-4a1d-9e3c-2f6a1b0d4e77"
 }
