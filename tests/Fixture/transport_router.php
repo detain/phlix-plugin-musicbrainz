@@ -11,6 +11,9 @@
  *   /headers      -> JSON {headers}   (request-header echo, HTTP_* scan)
  *   /headers/flood/N -> 200 'flood-body' with N DISTINCT X-Flood-<i> response
  *                  headers plus ETag '"flood"' (inbound header-cap leg, 035)
+ *   /headers/value/N -> 200 'value-body' with ETag '"valued"' plus one
+ *                  X-Big header whose value is exactly N bytes (inbound
+ *                  header-VALUE cap leg, musicbrainz-010)
  *   /status/NNN   -> HTTP status NNN with a body the client must discard
  *   /delay/S      -> sleep S seconds, then 200 'slow' (client-timeout leg)
  *   /etag         -> ETag '"v1"'; If-None-Match: '"v1"' -> 304, no body
@@ -70,6 +73,17 @@ if (preg_match('#^/headers/flood/(\d+)$#', $path, $matches) === 1) {
 
     header('ETag: "flood"');
     echo 'flood-body';
+    return;
+}
+
+// [musicbrainz-010] Header-value leg: reply with ONE header whose value is
+// exactly N bytes (a chatty endpoint emulation), so the per-value boundary
+// cap and its refusal shape are exercisable over a real socket.
+if (preg_match('#^/headers/value/(\d+)$#', $path, $matches) === 1) {
+    $bytes = min((int)$matches[1], 10 * 1024 * 1024);
+    header('X-Big: ' . str_repeat('z', $bytes), false);
+    header('ETag: "valued"');
+    echo 'value-body';
     return;
 }
 

@@ -312,7 +312,9 @@ final class MusicBrainzApiJsonBudgetTest extends TestCase
     /**
      * MBS-6: the per-body cap (256 KiB) times the 256-entry count bound
      * allowed ~64 MiB resident; the memo now also FIFO-evicts against an
-     * aggregate 4 MiB ceiling and keeps its byte sum exact.
+     * aggregate 4 MiB ceiling and keeps its byte sum exact. musicbrainz-010:
+     * the "real sum" the tracked bytes must equal is bodies AND the stored
+     * header name/value pairs, not bodies alone.
      */
     public function testEtagMemoAggregateBytesStayUnderCeiling(): void
     {
@@ -327,9 +329,9 @@ final class MusicBrainzApiJsonBudgetTest extends TestCase
             $h->api->searchArtists('artist' . $i);
         }
 
-        /** @var array<string, array{body: string}> $entries */
+        /** @var array<string, array{body: string, headers: array<string, string>}> $entries */
         $entries = MusicBrainzApi::processStateForTesting()['etagStore'];
-        $sum = array_sum(array_map(static fn (array $e): int => strlen($e['body']), $entries));
+        $sum = array_sum(array_map(self::retainedBytes(...), $entries));
         $ceiling = 4 * 1024 * 1024;
 
         $this->assertLessThanOrEqual($ceiling, $sum, 'Aggregate memoized bytes must respect the ceiling.');
@@ -339,7 +341,67 @@ final class MusicBrainzApiJsonBudgetTest extends TestCase
         $this->assertSame(
             $sum,
             MusicBrainzApi::processStateForTesting()['etagStoreBytes'],
-            'Tracked byte sum must equal the real sum.'
+            'Tracked byte sum must equal the real sum (bodies + headers).'
         );
+    }
+
+    /**
+     * musicbrainz-010: the aggregate ceiling bills the stored HEADERS too,
+     * not just bodies. A chatty endpoint (tiny bodies, one oversized header
+     * value each) used to slip past a body-only sum and pin well over 4 MiB
+     * of resident strings into the worker. Here the header bytes alone are
+     * what eviction must honor — a body-only accounting would retain every
+     * entry.
+     */
+    public function testEtagMemoBillsChattyHeaderBytesAgainstTheCeiling(): void
+    {
+        $logger = $this->recordingLogger();
+        $body = '{"artist-count":0}';
+        $bloat = str_repeat('y', 150 * 1024);
+        $h = $this->harness(
+            static fn (int $n, string $url): HttpResponse => new HttpResponse(
+                200,
+                $body,
+                ['etag' => '"e' . $n . '"', 'x-chatty' => $bloat]
+            ),
+            $logger
+        );
+
+        for ($i = 0; $i < 60; $i++) {
+            $h->api->searchArtists('artist' . $i);
+        }
+
+        /** @var array<string, array{body: string, headers: array<string, string>}> $entries */
+        $entries = MusicBrainzApi::processStateForTesting()['etagStore'];
+        $bodySum = array_sum(array_map(static fn (array $e): int => strlen($e['body']), $entries));
+        $realSum = array_sum(array_map(self::retainedBytes(...), $entries));
+        $ceiling = 4 * 1024 * 1024;
+
+        $this->assertLessThan($ceiling, $bodySum, 'Bodies alone sit far under the ceiling.');
+        $this->assertLessThanOrEqual($ceiling, $realSum, 'Header bytes must count against the ceiling.');
+        $this->assertGreaterThan(0, count($entries), 'Memo still retains recent entries.');
+        $this->assertLessThan(60, count($entries), 'Chatty headers drove FIFO eviction.');
+        $this->assertSame(
+            $realSum,
+            MusicBrainzApi::processStateForTesting()['etagStoreBytes'],
+            'Tracked sum must equal body + header bytes exactly.'
+        );
+    }
+
+    /**
+     * Bytes one memo entry retains: its body plus every stored header name
+     * and value (musicbrainz-010). Mirrors the production billing so the
+     * test can assert the tracked sum against what is really held.
+     *
+     * @param array{body: string, headers: array<string, string>} $entry
+     */
+    private static function retainedBytes(array $entry): int
+    {
+        $bytes = strlen($entry['body']);
+        foreach ($entry['headers'] as $name => $value) {
+            $bytes += strlen($name) + strlen($value);
+        }
+
+        return $bytes;
     }
 }

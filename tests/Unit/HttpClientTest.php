@@ -236,6 +236,38 @@ final class HttpClientTest extends TestCase
         $this->assertSame([], $flooded->headers);
     }
 
+    /**
+     * musicbrainz-010: the blocking leg's header collection is bounded per
+     * VALUE, not just by name count. A reply whose single header value
+     * exceeds the cap is REFUSED whole (transport-failure shape) rather than
+     * stored unbounded or silently clipped, so one chatty endpoint cannot
+     * inflate resident memory past the memo accounting above it.
+     */
+    public function testHeaderValueBelowCapIsDeliveredAndAboveCapIsRefused(): void
+    {
+        $cap = (new \ReflectionClass(HttpClient::class))->getConstant('MAX_RESPONSE_HEADER_VALUE_BYTES');
+        $this->assertIsInt($cap);
+        $this->assertSame(8192, $cap, 'Header-value boundary cap drifted (musicbrainz-010).');
+
+        $client = new HttpClient(10, null, null, true);
+
+        // Below the cap: the oversized-but-legal value is retained verbatim
+        // and the exchange behaves like any normal reply.
+        $ok = $client->get(self::endpoint('/headers/value/4096'));
+        $this->assertSame(200, $ok->status);
+        $this->assertSame('value-body', $ok->body);
+        $this->assertSame('"valued"', $ok->etag());
+        $this->assertArrayHasKey('x-big', $ok->headers);
+        $this->assertSame(4096, strlen($ok->headers['x-big']));
+
+        // Above the cap: refusal, nothing retained — the same transport-
+        // failure shape the API layer already handles.
+        $bloated = $client->get(self::endpoint('/headers/value/20000'));
+        $this->assertNull($bloated->status);
+        $this->assertNull($bloated->body);
+        $this->assertSame([], $bloated->headers);
+    }
+
     public function testGetReturnsNullOn404(): void
     {
         $client = new HttpClient(10, null, null, true);

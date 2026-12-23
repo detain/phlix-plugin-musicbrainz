@@ -222,6 +222,23 @@ final class HttpClient implements HttpClientInterface
     private const MAX_RESPONSE_HEADERS = 64;
 
     /**
+     * [musicbrainz-010] Length bound on ONE stored header value on the
+     * blocking leg. The 035 law capped the SET of names (64) but left each
+     * value trim-only and unbounded, so a single trust-set-listed endpoint
+     * could hand the resident process one gigantic string per name — and
+     * every distinct name the API layer memoizes with an ETag keeps that
+     * string alive for the entry's life. Real MusicBrainz / Cover Art
+     * Archive / archive.org values (ETags, retry-after, content-type,
+     * rate-limit headers) are tens of bytes; 8 KiB is generous headroom that
+     * only pathological exchanges reach. Like the name cap, overflow
+     * REFUSES the whole exchange rather than silently truncating: a clipped
+     * ETag would poison conditional-GET replay and a clipped retry-after
+     * would mis-pace, and the memo's byte accounting cannot bill what the
+     * transport never bounded.
+     */
+    private const MAX_RESPONSE_HEADER_VALUE_BYTES = 8192;
+
+    /**
      * Resolve a Location against the current URL: absolute, protocol-relative
      * or path-absolute. Anything else (path-relative, unparseable) is null.
      */
@@ -753,9 +770,10 @@ final class HttpClient implements HttpClientInterface
 
         /** @var array<string, string> $responseHeaders */
         $responseHeaders = [];
-        // [phlix-musicbrainz-035] Set when the exchange tried to carry more
-        // distinct header names than the boundary cap admits; checked after
-        // the transfer, where it refuses the response outright.
+        // [phlix-musicbrainz-035] + [musicbrainz-010] Set when the exchange
+        // tried to carry more distinct header names than the boundary cap
+        // admits, or a single value longer than the per-value cap admits;
+        // checked after the transfer, where it refuses the response outright.
         $headerOverflow = false;
         // A blank User-Agent would violate the MusicBrainz etiquette contract
         // AND curl_setopt_array's non-empty-string option shape; the
@@ -807,13 +825,19 @@ final class HttpClient implements HttpClientInterface
                 if ($line !== '' && str_contains($line, ':')) {
                     [$name, $value] = explode(':', $line, 2);
                     $lower = strtolower(trim($name));
+                    $value = trim($value);
                     // [phlix-musicbrainz-035] Boundary cap on inbound volume:
                     // a repeated name still overwrites in place (bounded by
                     // the name set), but a NEW name past the cap marks the
                     // exchange refused instead of growing the resident map.
+                    // [musicbrainz-010] The same refusal law now bounds one
+                    // value's length: an over-cap value is never stored (not
+                    // even clipped) and condemns the exchange.
                     $known = array_key_exists($lower, $responseHeaders);
-                    if ($known || count($responseHeaders) < self::MAX_RESPONSE_HEADERS) {
-                        $responseHeaders[$lower] = trim($value);
+                    if (strlen($value) > self::MAX_RESPONSE_HEADER_VALUE_BYTES) {
+                        $headerOverflow = true;
+                    } elseif ($known || count($responseHeaders) < self::MAX_RESPONSE_HEADERS) {
+                        $responseHeaders[$lower] = $value;
                     } else {
                         $headerOverflow = true;
                     }
@@ -857,11 +881,14 @@ final class HttpClient implements HttpClientInterface
         }
 
         if ($headerOverflow) {
-            // [phlix-musicbrainz-035] An endpoint that tried to carry more
-            // distinct header names than the boundary cap admits is refused
+            // [phlix-musicbrainz-035] + [musicbrainz-010] An endpoint that
+            // tried to carry more distinct header names than the boundary
+            // cap admits, or a value past the per-value cap, is refused
             // whole, in the transport-failure shape: a silently truncated
             // header set could drop retry-after, etag or location and turn
-            // the pacing and conditional-get laws into theater.
+            // the pacing and conditional-get laws into theater, and an
+            // unbounded value would let one reply inflate the resident
+            // process past every memo accounting above it.
             return HttpResponse::failure();
         }
 

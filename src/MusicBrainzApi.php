@@ -120,8 +120,14 @@ final class MusicBrainzApi
     /**
      * Aggregate byte ceiling for the whole ETag memo (MBS-6): the per-body
      * cap times the 256-entry count bound still allowed ~64 MiB of resident
-     * bodies. The sum of stored body bytes is tracked and FIFO-evicted
-     * against this ceiling (a 256 KiB body still fits; 16 of them fill it).
+     * bodies. The sum of every byte the memo retains is tracked and
+     * FIFO-evicted against this ceiling (a 256 KiB body still fits; 16 of
+     * them fill it). musicbrainz-010: the billed sum is bodies AND the
+     * header names/values stored alongside them — an entry keeps the whole
+     * header array so a 304 can replay the original reply, and those
+     * strings sit in the resident worker for the entry's life. Counting
+     * bodies alone made this ceiling a body-only fiction a chatty endpoint
+     * could exceed by any margin it liked.
      */
     private const ETAG_MEMO_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 
@@ -236,7 +242,11 @@ final class MusicBrainzApi
      */
     private static array $etagStore = [];
 
-    /** @var int Sum of body bytes currently held in $etagStore (MBS-6) */
+    /**
+     * @var int Sum of retained bytes currently held in $etagStore: every
+     *          stored body plus every stored header name and value
+     *          (MBS-6, musicbrainz-010)
+     */
     private static int $etagStoreBytes = 0;
 
     /**
@@ -653,7 +663,7 @@ final class MusicBrainzApi
             && $etag !== null
             && strlen($response->body) <= self::ETAG_MEMO_MAX_BODY_BYTES
         ) {
-            $bytes = strlen($response->body);
+            $bytes = self::etagEntryBytes($response->body, $response->headers);
             self::etagForget($key);
             while (
                 self::$etagStore !== []
@@ -690,10 +700,32 @@ final class MusicBrainzApi
     /** Drop one ETag memo entry, keeping the aggregate byte sum exact (MBS-6). */
     private static function etagForget(string $key): void
     {
-        if (isset(self::$etagStore[$key])) {
-            self::$etagStoreBytes -= strlen(self::$etagStore[$key]['body']);
+        $entry = self::$etagStore[$key] ?? null;
+        if ($entry !== null) {
+            self::$etagStoreBytes -= self::etagEntryBytes($entry['body'], $entry['headers']);
             unset(self::$etagStore[$key]);
         }
+    }
+
+    /**
+     * Bytes one ETag memo entry retains: its body plus every stored header
+     * name and value (musicbrainz-010). The store holds the response header
+     * array so a revalidated 304 can be answered with the original headers,
+     * and those strings are resident for the entry's life — so they are
+     * billed into $etagStoreBytes and evicted against the aggregate ceiling
+     * exactly like the body. Both the add and the forget side call this, so
+     * the tracked sum can never drift from what is really held.
+     *
+     * @param array<string, string> $headers
+     */
+    private static function etagEntryBytes(string $body, array $headers): int
+    {
+        $bytes = strlen($body);
+        foreach ($headers as $name => $value) {
+            $bytes += strlen($name) + strlen($value);
+        }
+
+        return $bytes;
     }
 
     /**
