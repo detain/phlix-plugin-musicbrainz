@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup PHP ${{ matrix.php }}
-        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60
+        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60 # v2.40.0
         with:
           php-version: ${{ matrix.php }}
           coverage: pcov
@@ -38,7 +38,7 @@ jobs:
       # setup-php provides pcov above, so ./coverage.xml is written by the run
       # itself - no extra --coverage flag is needed.
       - name: Upload coverage to Codacy
-        uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699
+        uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
         # Never allowed to fail the build: a missing/expired token or a Codacy
         # outage must not turn CI red.
         continue-on-error: true
@@ -50,14 +50,22 @@ jobs:
 
       - name: Run PHPStan
         # The composer script carries '-c phpstan.neon' explicitly: that file
-        # is where the zero-baseline doctrine lives (level 9, src paths, and
-        # the bootstrapFiles stub wiring). Relying on phpstan's cwd
+        # is where the zero-baseline doctrine lives (level 9, src+scripts
+        # paths with the documented tests/ exclusion, and the bootstrapFiles
+        # stub wiring). Relying on phpstan's cwd
         # autodiscovery would silently analyse src without the host-class
         # stubs if the cwd or discovery ever changed.
         run: composer phpstan
 
       - name: Run PHPCS
-        run: vendor/bin/phpcs src --standard=PSR12
+        # Same surface as local by construction (musicbrainz-056): CI runs
+        # the composer script instead of re-invoking the binary with its own
+        # path list, so the two can never drift. The script's surface is src/
+        # with raw PSR12; scripts/ is not linted here because a CLI entry
+        # point is side effects by design (PSR1.Files.SideEffects) — it is
+        # covered by PHPStan above instead — and tests/ carries pre-existing
+        # PSR12 formatting debt owned by the test lanes, not by CI hygiene.
+        run: composer phpcs
 
   # S246 — this repository had NO security audit gate at all. On 2026-08-06 a
   # HIGH advisory (CVE-2026-67434, OS command injection, GHSA-hmqg-cxww-wqhq)
@@ -85,8 +93,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60
+        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60 # v2.40.0
         with:
+          # Deliberately a literal, not the phpunit job's matrix context
+          # (musicbrainz-057): this is a standalone job with no matrix to
+          # derive from, and the audit verdict depends only on the committed
+          # composer.lock, not on the runtime. '8.3' is the floor composer.json
+          # requires (>=8.3), so the gate runs on the oldest supported PHP.
           php-version: '8.3'
           tools: composer:v2
 

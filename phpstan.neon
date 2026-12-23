@@ -2,13 +2,24 @@ parameters:
     level: 9
     paths:
         - src
+        - scripts
+        # tests/ is deliberately NOT analysed here (musicbrainz-056: the
+        # exclusion is documented, not silently inherited). Measured
+        # 2026-12-23: level 9 over tests/ reports 365 findings — undefined
+        # property access on mock shapes, mixed-offset reads on array
+        # fixtures, untyped $message params in test log doubles — which are
+        # properties of PHPUnit test code, not defects in it. scripts/ IS
+        # analysed because it is production code (the audit gate runs in CI)
+        # and measures clean at level 9. Re-measure tests/ before ever
+        # widening this list; it will not be clean without a dedicated pass.
     bootstrapFiles:
         - vendor/autoload.php
         # The plugin talks to host-supplied classes that are deliberately not
         # composer dependencies (phlix-server's library model + the resident
         # Workerman HTTP client). PHPStan analyzes them through the same
         # verbatim-shape stubs the runtime guards hide behind, which keeps the
-        # whole of src/ at level 9 with no ignoreErrors and no baseline file.
+        # whole of src/ and scripts/ at level 9 with no ignoreErrors and no
+        # baseline file.
         - tests/Stub/PhlixMediaItem.php
         - tests/Stub/PhlixItemRepository.php
         - tests/Stub/WorkermanHttpClient.php
