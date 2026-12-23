@@ -798,40 +798,49 @@ final class MusicBrainzApi
      *
      * A 429/503 raises the escalation level (bounded), and the caller-facing
      * park window becomes max(delay * 2^level, Retry-After) capped at
-     * MAX_BACKOFF_MS. Any non-rate-limited response the server actually
-     * answered (success, 404, 5xx other than 503) resets the escalation:
-     * the service is replying without throttling, so the next limit signal
-     * starts the climb again from level 1.
+     * MAX_BACKOFF_MS.
      *
-     * A transport failure (status === null: DNS/connect/timeout, or a fence
-     * refusal) carries no signal from the server at all, so it neither
-     * escalates nor resets (MBS-12): a 429 -> timeout -> 429 sequence keeps
-     * climbing instead of restarting at level 1, and an open park window is
-     * still honoured by the next request.
+     * Only a genuine 200 WITH a delivered body resets the climb: the service
+     * answered the thing we asked for, un-throttled. Every other completed
+     * status — a 304 revalidation, a 404 miss, a 4xx that is not 429, a 5xx
+     * that is not 503, a 200 that carried no body — is NEUTRAL
+     * (phlix-musicbrainz-007): it proves the server is talking, not that it
+     * stopped throttling us, and the old blanket reset dropped a live park
+     * window straight back to base delay mid-climb.
+     *
+     * Transport-synthetic shapes carry no signal from the server at all and
+     * are likewise neutral: status === null (DNS/connect/timeout, fence
+     * refusal — the MBS-12 law) and the 413 isTooLarge abort, which OUR
+     * byte budget generates, not MusicBrainz. Treating that abort as server
+     * approval was the asymmetry this closes. A 429 -> timeout -> 429
+     * sequence keeps climbing instead of restarting at level 1, and an open
+     * park window is still honoured by the next request.
      */
     private function observeRateSignals(HttpResponse $response): void
     {
-        if ($response->status === null) {
+        if ($response->status === null || $response->isTooLarge()) {
             return;
         }
 
-        if (!$response->isRateLimited()) {
+        if ($response->isRateLimited()) {
+            self::$backoffLevel = min(self::$backoffLevel + 1, self::MAX_BACKOFF_LEVEL);
+
+            $escalatedMs = $this->rateLimitDelay * (2 ** self::$backoffLevel);
+            $retryAfter = $response->retryAfterSeconds();
+            $parkMs = min(
+                self::MAX_BACKOFF_MS,
+                $retryAfter !== null ? max($escalatedMs, $retryAfter * 1000) : $escalatedMs
+            );
+
+            self::$backoffUntilHrMs = $this->monotonicMs() + $parkMs;
+
+            return;
+        }
+
+        if ($response->status === 200 && $response->body !== null) {
             self::$backoffLevel = 0;
             self::$backoffUntilHrMs = null;
-
-            return;
         }
-
-        self::$backoffLevel = min(self::$backoffLevel + 1, self::MAX_BACKOFF_LEVEL);
-
-        $escalatedMs = $this->rateLimitDelay * (2 ** self::$backoffLevel);
-        $retryAfter = $response->retryAfterSeconds();
-        $parkMs = min(
-            self::MAX_BACKOFF_MS,
-            $retryAfter !== null ? max($escalatedMs, $retryAfter * 1000) : $escalatedMs
-        );
-
-        self::$backoffUntilHrMs = $this->monotonicMs() + $parkMs;
     }
 
     /**

@@ -57,4 +57,32 @@ final class HttpResponseTest extends TestCase
         $this->assertNull((new HttpResponse(429, null, ['retry-after' => 'soon maybe']))->retryAfterSeconds());
         $this->assertNull((new HttpResponse(429, null))->retryAfterSeconds());
     }
+
+    /**
+     * musicbrainz-036: the delay arm is validated with is_numeric and
+     * clamped with min() BEFORE any (int) cast — a 4000-digit hint must
+     * land on the parse-time ceiling, never saturate through float
+     * promotion to PHP_INT_MAX. Exponent notation reaching INF and signed
+     * / fractional numerics take the same bounded path.
+     */
+    public function testRetryAfterIsClampedAtParse(): void
+    {
+        $huge = new HttpResponse(429, null, ['retry-after' => str_repeat('9', 4000)]);
+        $this->assertSame(HttpResponse::MAX_RETRY_AFTER_SECONDS, $huge->retryAfterSeconds());
+
+        $exp = new HttpResponse(429, null, ['retry-after' => '1e999']);
+        $this->assertSame(HttpResponse::MAX_RETRY_AFTER_SECONDS, $exp->retryAfterSeconds());
+
+        $frac = new HttpResponse(503, null, ['retry-after' => '1.5']);
+        $this->assertSame(1, $frac->retryAfterSeconds(), 'A fractional hint truncates after the clamp.');
+
+        $neg = new HttpResponse(503, null, ['retry-after' => '-30']);
+        $this->assertSame(0, $neg->retryAfterSeconds(), 'A past hint floors at zero.');
+
+        // The HTTP-date arm (wall-clock based, per the source note) shares
+        // the same parse-time ceiling: a hint a day out is garbage for
+        // pacing and must not reach the caller unbounded.
+        $far = new HttpResponse(503, null, ['retry-after' => gmdate('D, d M Y H:i:s', time() + 86400) . ' GMT']);
+        $this->assertSame(HttpResponse::MAX_RETRY_AFTER_SECONDS, $far->retryAfterSeconds());
+    }
 }

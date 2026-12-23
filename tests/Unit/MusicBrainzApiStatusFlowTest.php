@@ -231,6 +231,117 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
         $this->assertLessThanOrEqual(60000, $slept[2]);
     }
 
+    /**
+     * Build an API on the constructor clock seam with the shipped 1100ms
+     * delay, driven by a responder that only sees the dial number
+     * (phlix-musicbrainz-007 pins; mirrors the transport-failure test).
+     *
+     * @param \Closure(int): HttpResponse $responder
+     */
+    private function apiWithDelay(\Closure $responder): MusicBrainzApi
+    {
+        $test = $this;
+        $client = new class ($responder, $test) implements HttpClientInterface {
+            public function __construct(private \Closure $responder, private object $test)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->test->calls[] = ['url' => $url, 'headers' => $headers, 'query' => $query];
+
+                return ($this->responder)(count($this->test->calls));
+            }
+        };
+
+        return new MusicBrainzApi(
+            $client,
+            'PhlixTest/1.0 (https://example.com/contact)',
+            1100,
+            null,
+            function (int $ms): void {
+                $this->slept[] = $ms;
+            },
+            static fn (): int => $test->now
+        );
+    }
+
+    /**
+     * Assert the escalator is still parked at exactly the given level and
+     * window — the shape phlix-musicbrainz-007 pins for neutral shapes.
+     */
+    private function assertStillParked(int $level, ?int $window, string $shape): void
+    {
+        $state = MusicBrainzApi::processStateForTesting();
+        $this->assertSame($level, $state['backoffLevel'], "Mid-climb $shape must not reset the escalation level.");
+        $this->assertSame($window, $state['backoffUntilHrMs'], "Mid-climb $shape must not close the park window.");
+    }
+
+    /**
+     * phlix-musicbrainz-007: the 413 isTooLarge shape is OUR transport's
+     * byte-budget abort, not a MusicBrainz answer — the old blanket reset
+     * read it as server approval and dropped a live park straight back to
+     * base delay. Pin: park live, synthetic 413, still parked.
+     */
+    public function testSynthetic413LeavesBackoffLevelAndWindowUntouched(): void
+    {
+        $api = $this->apiWithDelay(static fn (int $n): HttpResponse => match ($n) {
+            1 => new HttpResponse(503, null),
+            2 => HttpResponse::contentTooLarge(),
+            default => HttpResponse::fromBody('{"artists":[]}'),
+        });
+
+        $api->searchArtists('c1');   // 503 -> level 1, park opens on the seam clock
+        $window = MusicBrainzApi::processStateForTesting()['backoffUntilHrMs'];
+        $this->assertSame(102200, $window, 'delay 1100 * 2^1 = 2200ms park.');
+
+        $this->slept = [];
+        $api->searchArtists('c2');   // pays the park; the synthetic 413 must be neutral
+        $this->assertNotEmpty($this->slept, 'The size-abort exchange still paid the open park.');
+        $this->assertGreaterThanOrEqual(2190, $this->slept[0]);
+        $this->assertStillParked(1, $window, 'transport-synthetic 413');
+
+        $api->searchArtists('c3');   // genuine 200 with body -> reset
+        $state = MusicBrainzApi::processStateForTesting();
+        $this->assertSame(0, $state['backoffLevel'], 'A genuine 200 with a body resets the climb.');
+        $this->assertNull($state['backoffUntilHrMs'], 'The reset clears the park window.');
+    }
+
+    /**
+     * phlix-musicbrainz-007, reset-arm law: only a genuine 200 WITH a
+     * delivered body is evidence the service stopped throttling us. A 404
+     * miss, a 5xx-not-503 and a bodiless 200 are completed statuses that
+     * carry no such proof — mid-climb they must leave level and window
+     * exactly as the 503 opened them.
+     */
+    public function testOnlyGenuine200WithBodyResetsTheClimb(): void
+    {
+        $api = $this->apiWithDelay(static fn (int $n): HttpResponse => match ($n) {
+            1 => new HttpResponse(503, null),
+            2 => new HttpResponse(404, null),
+            3 => new HttpResponse(500, null),
+            4 => new HttpResponse(200, null),
+            default => HttpResponse::fromBody('{"artists":[]}'),
+        });
+
+        $api->searchArtists('b1');   // 503 -> level 1, window opens
+        $this->assertSame(1, MusicBrainzApi::processStateForTesting()['backoffLevel']);
+        $window = MusicBrainzApi::processStateForTesting()['backoffUntilHrMs'];
+        $this->assertSame(102200, $window);
+
+        $api->searchArtists('b2');   // 404: genuine-absent, not approval
+        $this->assertStillParked(1, $window, '404 miss');
+        $api->searchArtists('b3');   // 500: the server is broken, not un-throttled
+        $this->assertStillParked(1, $window, '500');
+        $api->searchArtists('b4');   // 200 that delivered no body: nothing was served
+        $this->assertStillParked(1, $window, 'bodiless 200');
+
+        $api->searchArtists('b5');   // genuine 200 with body -> reset
+        $state = MusicBrainzApi::processStateForTesting();
+        $this->assertSame(0, $state['backoffLevel'], 'Only a genuine 200 with a body resets the climb.');
+        $this->assertNull($state['backoffUntilHrMs'], 'The reset clears the park window.');
+    }
+
     public function testNotFoundIsMemoizedButTransportFailureIsNot(): void
     {
         $api = $this->api(static function (int $n, string $url): HttpResponse {

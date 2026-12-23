@@ -29,6 +29,15 @@ namespace Phlix\Plugin\MusicBrainz;
 final class HttpResponse
 {
     /**
+     * Sanity ceiling for one Retry-After hint, in seconds (musicbrainz-036):
+     * an upstream hint beyond one hour is garbage for our purposes, and the
+     * parse clamps to it BEFORE any (int) cast so no unbounded arithmetic
+     * ever reaches a caller. The caller-facing park window is governed
+     * separately by MusicBrainzApi::MAX_BACKOFF_MS.
+     */
+    public const MAX_RETRY_AFTER_SECONDS = 3600;
+
+    /**
      * @param array<string, string> $headers Response headers with lowercase keys
      */
     public function __construct(
@@ -105,6 +114,14 @@ final class HttpResponse
     /**
      * The Retry-After hint in whole seconds, accepting both forms (delay in
      * seconds and an HTTP date), or null when absent/unparseable.
+     *
+     * musicbrainz-036: the delay arm is validated with is_numeric and
+     * clamped with min() BEFORE any (int) cast — a bare cast of an
+     * out-of-range numeric string saturates through float promotion
+     * (PHP_INT_MAX), and the consumer's park-window cap must not be the
+     * first thing that bounds the arithmetic. The clamp ceiling is a sanity
+     * bound on the hint itself; the backoff window stays governed by
+     * MusicBrainzApi's own cap.
      */
     public function retryAfterSeconds(): ?int
     {
@@ -113,15 +130,21 @@ final class HttpResponse
             return null;
         }
 
-        if (ctype_digit($value)) {
-            return (int)$value;
+        if (is_numeric($value)) {
+            return (int) max(0.0, min((float) $value, (float) self::MAX_RETRY_AFTER_SECONDS));
         }
 
+        // HTTP-date arm. NOTE the wall-clock dependency (musicbrainz-036):
+        // strtotime() and time() read the SYSTEM clock, while every other
+        // pacing decision in this plugin runs on the hrtime() monotonic
+        // seam. An NTP step or manual setback therefore skews only this
+        // arm's delta — never the monotonic window it feeds — and the
+        // result stays bounded by the same clamp below.
         $when = strtotime($value);
         if ($when === false) {
             return null;
         }
 
-        return max(0, $when - time());
+        return max(0, min($when - time(), self::MAX_RETRY_AFTER_SECONDS));
     }
 }
