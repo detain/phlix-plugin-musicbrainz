@@ -105,11 +105,21 @@ the parsers in `src/MetadataEnricher.php`.
   release-credit fields `artist_mbid`, `artist_name`, `artist_credits` and
   `artist_credit_display`.
 - `tracks` — the matched recording as ONE flat record (`mbid`, `title`,
-  `duration_ms`, `position`, `number`, `isrc`, `artist_mbid`, `artist_name`,
-  `artist_credits`, `artist_credit_display`). The plural key is a legacy
-  misnomer kept for compatibility: it never holds a list.
+  `duration_ms`, `position` and `number` (null on search-shaped rows — the
+  recording-search shape carries neither key, so when the match comes from a
+  search rather than a full lookup both persist as `null`), `isrc`,
+  `artist_mbid`, `artist_name`, `artist_credits`,
+  `artist_credit_display`). The plural key is a legacy misnomer kept for
+  compatibility: it never holds a list.
 - `album_art` — a boolean presence marker meaning cover art was found via the
   Cover Art Archive. No image bytes are stored.
+
+The `isrc` key above is output only. On input, the plugin additionally
+reads the item's own `metadata.isrc`: when that key is present and holds a
+valid ISRC, matching takes the anchored `isrc:` fast path instead of the
+title/artist phrase search. The host's scanner never writes an `isrc`
+metadata key, so the fast path engages only when an external writer (e.g. a
+tag-import pipeline) emits one; on stock host data it never fires.
 
 Field semantics: string values are scrubbed of control characters and
 length-capped; a field the lookup did not carry is stored as `null`, and list
@@ -124,6 +134,17 @@ update, carries a previously stored section forward when a later enrichment
 returns that section empty, and treats `album_art` as monotone — once a
 successful lookup marks it `true`, a later miss does not unset it. A section
 that never had data remains `[]`.
+
+Where an operator reads this: the `metadata_json` blob is returned by the
+host's item detail API and rendered in the item detail view of the admin UI.
+Two persistence caveats. The host's admin clear-metadata action strips
+top-level provider-fetched keys but does not strip the nested
+`musicbrainz` block, so enriched fields survive it (a host-side fix is
+tracked separately). Uninstalling the plugin likewise leaves per-item data
+untouched: the host uninstall path removes only the plugin directory and its
+registry/settings rows, so every already-enriched item keeps its
+`metadata_json.musicbrainz` block — including the monotone `album_art`
+marker.
 
 ## API Rate Limiting
 
