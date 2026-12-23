@@ -656,11 +656,23 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
 
     /**
      * Build the API client from current settings.
+     *
+     * phlix-musicbrainz-012: the transport's diagnostic sink
+     * [phlix-musicbrainz-051] is wired to the plugin's PSR-3 logger here, so
+     * an async transport event in a host-shaped run reaches the host log
+     * channel instead of error_log. HttpClient's own error_log default is
+     * untouched and stays the standalone (direct-construction) posture.
      */
     private function buildApi(): MusicBrainzApi
     {
+        $logger = $this->logger;
+
         return new MusicBrainzApi(
-            null,
+            new HttpClient(
+                transportLogSink: static function (string $event, array $context) use ($logger): void {
+                    $logger->warning($event, $context);
+                }
+            ),
             $this->settings->userAgent,
             $this->settings->rateLimitDelay,
             $this->logger
