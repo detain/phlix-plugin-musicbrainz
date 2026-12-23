@@ -65,6 +65,31 @@ rebuilt, so toggle or delay changes take effect after you disable and re-enable 
 plugin (or restart the server). Enrichment already in flight may finish with the old
 settings; queued-but-not-yet-drained items are dropped when the plugin is disabled.
 
+## Backfill
+
+Enrichment is triggered ONLY by `phlix.library.item.added`, which the host
+scanner dispatches for a genuinely-new track insert. What that means for
+catching up an existing library:
+
+- **A rescan does not re-enrich.** Re-scanning a library that already holds
+  the files upserts the existing rows (`MusicLibraryScanner::upsertTrack()`
+  returns `'updated'`) and dispatches `MediaItemAdded` only on the `'added'`
+  path — so already-present items are never re-dispatched and this plugin
+  enriches none of them retroactively.
+- **No per-item manual trigger exists today.** There is no admin action,
+  API route or CLI command that calls `MusicBrainzPlugin::enrichItem()` for
+  one item. The method is `public` so host code *can* enrich a single item
+  synchronously, but the shipped host has no such caller. (The host's
+  `PluginLoader::getEntryInstance()` admin path does construct an entry and
+  call `configure()`, but that is not an enrichment caller.)
+- **What does backfill:** items added to the library *after* the plugin is
+  enabled fire `MediaItemAdded` and are enqueued normally. To enrich a
+  library that predates the plugin, the items must be re-inserted (removed
+  and re-scanned as new) so the event fires per item.
+
+The in-memory queue is not persisted, so an item still waiting when the
+plugin is disabled or the server restarts is dropped and not retried.
+
 ## Stored Metadata
 
 A successful enrichment writes a `musicbrainz` object into the item's

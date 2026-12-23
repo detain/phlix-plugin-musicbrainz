@@ -78,21 +78,6 @@ final class MusicBrainzPluginTest extends TestCase
         );
     }
 
-    public function testGetSettingsForSpa(): void
-    {
-        $plugin = new MusicBrainzPlugin();
-
-        $plugin->configure([
-            'enabled' => true,
-            'user_agent' => 'TestAgent/1.0 (test@example.com)',
-        ]);
-
-        $spaSettings = $plugin->getSettingsForSpa();
-
-        $this->assertTrue($spaSettings['enabled']);
-        $this->assertSame('TestAgent/1.0 (test@example.com)', $spaSettings['user_agent']);
-    }
-
     public function testPluginIsNotConfiguredWhenDisabled(): void
     {
         $plugin = new MusicBrainzPlugin();

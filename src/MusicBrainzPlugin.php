@@ -26,8 +26,11 @@ use Psr\Log\NullLogger;
  * Subscribes to {@see MediaItemAdded} (`phlix.library.item.added`) — the
  * PER-ITEM event the scanner fires as each new file is persisted — and
  * enriches music tracks with metadata from MusicBrainz and the Cover Art
- * Archive. {@see self::enrichItem()} is also callable directly (e.g. from an
- * on-demand "refresh metadata" admin action).
+ * Archive. The scanner dispatches the event only for genuinely-new inserts,
+ * so a rescan of existing items does NOT re-enrich them, and no admin
+ * action, route or CLI command calls {@see self::enrichItem()} today: it is
+ * public so host code CAN enrich one item synchronously, but the shipped
+ * host has no such caller (see the Backfill section of the README).
  *
  * ## Why NOT `LibraryScanCompleted`
  *
@@ -625,16 +628,6 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     public function getSettings(): MusicBrainzSettings
     {
         return $this->settings;
-    }
-
-    /**
-     * Get settings safe to return to the admin SPA.
-     *
-     * @return array<string, mixed>
-     */
-    public function getSettingsForSpa(): array
-    {
-        return $this->settings->toSpaArray();
     }
 
     /**
