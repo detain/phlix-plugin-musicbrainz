@@ -5,8 +5,8 @@
  *
  * src/HttpClient.php takes the non-blocking path only when the venue gate of
  * [phlix-musicbrainz-001] admits it: a resident Workerman\Http\Client AND a
- * coroutine-carrying context on the one event loop whose runtime hooks make
- * the wait spin pump — and never for https on that loop, whose TLS reads
+ * coroutine-carrying context on the one event loop whose runtime drives the
+ * coroutine wait — and never for https on that loop, whose TLS reads
  * stall after the handshake (the estate event-loop TLS law the host
  * centralises in EventLoopTls and OMDb restates in-plugin). The bootstrap
  * installs guarded presence-doubles, so class_exists alone can never drive
@@ -177,13 +177,19 @@ final class HttpClientAsyncWaitTest extends TestCase
      * @param (callable(string, array<string, string>): void)|null $sink
      *   Transport-diagnostic recorder for the [051] legs; defaults to a
      *   silent sink so unrelated cases never touch error_log.
+     * @param (callable(): int)|null $clock
+     *   Monotonic-ns clock seam [musicbrainz-065]: a scripted clock lets a
+     *   case bound the give-up on the reads the wait itself makes, instead
+     *   of on wall-clock scheduling headroom. Production default (null) is
+     *   the real hrtime.
      */
     private function getAsync(
         object $client,
         string $url,
         array $options,
         int $timeout = 15,
-        ?callable $sink = null
+        ?callable $sink = null,
+        ?callable $clock = null
     ): HttpResponse {
         $httpClient = new HttpClient(
             $timeout,
@@ -196,7 +202,8 @@ final class HttpClientAsyncWaitTest extends TestCase
             false,
             $sink ?? static function (string $event, array $context): void {
                 unset($event, $context);
-            }
+            },
+            $clock
         );
 
         // MBS-2: the fence lives in get(); an injected factory selects the
@@ -620,14 +627,55 @@ final class HttpClientAsyncWaitTest extends TestCase
         // counted iterations (0.001 per wake), so with a cheap sleeper it
         // returned after at most a millisecond-scale sprint; the deadline
         // must be derived from hrtime against the wall clock instead.
+        //
+        // [musicbrainz-065]: the CEILING is no longer a fixed 4000 ms of
+        // wall clock. That bound measured the bench's scheduling latency
+        // rather than the wait — a loaded CI runner could legitimately cross
+        // it while the give-up behaved perfectly. The ceiling now derives
+        // from the clock seam: the loop's own reads are watched (real
+        // hrtime, wrapped) and the law is that it stops at the FIRST read at
+        // or past the deadline — one read late is the entire overshoot,
+        // whatever that costs in wall time. Tracked in O(1): the no-op
+        // sleeper means a one-second wait reads the clock millions of times.
+        $reads = 0;
+        $baseNs = 0;
+        $lastNs = 0;
+        $lateReads = 0;
+        $clock = static function () use (&$reads, &$baseNs, &$lastNs, &$lateReads): int {
+            $now = hrtime(true);
+            $reads++;
+
+            if ($reads === 1) {
+                $baseNs = $now;
+            } elseif ($now >= $baseNs + 1_000_000_000 && $lastNs >= $baseNs + 1_000_000_000) {
+                // A read past the deadline that was not the first one: the
+                // loop kept deciding after it should already have given up.
+                $lateReads++;
+            }
+
+            $lastNs = $now;
+
+            return $now;
+        };
+
         $start = hrtime(true);
         $client = $this->scriptClient('hang');
-        $result = $this->getAsync($client, 'https://musicbrainz.org/ws/2/artist/mbid-6', [], 0);
+        $result = $this->getAsync($client, 'https://musicbrainz.org/ws/2/artist/mbid-6', [], 0, null, $clock);
         $elapsedMs = (int) ((hrtime(true) - $start) / 1000000);
 
         $this->assertNull($result->status, 'An abandoned async exchange resolves as a transport failure.');
         $this->assertGreaterThanOrEqual(800, $elapsedMs, 'The give-up must wait out the real deadline, not a count.');
-        $this->assertLessThan(4000, $elapsedMs, 'The give-up must not overshoot into a multiple of the budget.');
+        $this->assertGreaterThanOrEqual(2, $reads, 'The wait must decide on its own clock, not on how long each sleep happened to take.');
+        $this->assertGreaterThanOrEqual(
+            $baseNs + 1_000_000_000,
+            $lastNs,
+            'The give-up read must be at or past the deadline — the loop cannot return early.'
+        );
+        $this->assertSame(
+            0,
+            $lateReads,
+            'At most one clock read may pass the deadline: the give-up is bounded by a single clock interval, seam-derived and load-independent.'
+        );
 
         // A late arrival on the abandoned request must be inert: invoking
         // the captured success callback after give-up may not throw and may
@@ -642,6 +690,57 @@ final class HttpClientAsyncWaitTest extends TestCase
         $second = $this->getAsync($fresh, 'https://musicbrainz.org/ws/2/artist/mbid-7', [], 0);
         $this->assertSame(200, $second->status);
         $this->assertSame('clean-slate', $second->body);
+    }
+
+    /**
+     * [musicbrainz-065]: the give-up boundary proven seam-side with a
+     * scripted monotonic clock, so it is exact rather than statistical. The
+     * seam advances 250 ms per read and timeout=0 floors the deadline at
+     * base + 1 s, so the loop sleeps on each of the three reads below the
+     * deadline and stops on the fourth that reaches it. No wall clock is
+     * consulted anywhere in this case, which is what makes it green under
+     * any bench load.
+     */
+    public function testAsyncLegGiveUpBoundaryIsExactlyOneClockIntervalPastTheDeadline(): void
+    {
+        $stepNs = 250_000_000;
+        /** @var list<int> $reads */
+        $reads = [];
+        $clock = static function () use (&$reads, $stepNs): int {
+            $reads[] = $stepNs * count($reads);
+
+            return $reads[count($reads) - 1];
+        };
+
+        $spins = 0;
+        $client = $this->scriptClient('hang');
+        $http = new HttpClient(
+            0,
+            static fn (array $config): object => $client,
+            static function (int $microseconds) use (&$spins): void {
+                unset($microseconds);
+                $spins++;
+            },
+            false,
+            static function (string $event, array $context): void {
+                unset($event, $context);
+            },
+            $clock
+        );
+
+        $result = $http->get('https://musicbrainz.org/ws/2/artist/mbid-clock-boundary');
+
+        $this->assertNull($result->status, 'A give-up on the scripted clock is the same transport failure.');
+        $this->assertSame(
+            [0, $stepNs, 2 * $stepNs, 3 * $stepNs, 4 * $stepNs],
+            $reads,
+            'The loop reads its clock once per decision and stops at the first read at or past the 1 s deadline.'
+        );
+        $this->assertSame(
+            3,
+            $spins,
+            'Three sleeps — one per read below the deadline, never a fourth after the read that reaches it.'
+        );
     }
 
     /**

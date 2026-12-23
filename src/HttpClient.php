@@ -21,7 +21,7 @@ namespace Phlix\Plugin\MusicBrainz;
  * fires. But the mere presence of `Workerman\Http\Client` cannot decide that
  * leg [phlix-musicbrainz-001]: the host composer hard-requires workerman, so
  * the class is ALWAYS loaded in a server process, while the cooperative wait
- * only completes on venues whose runtime hooks the sleep tick, and https
+ * only completes on venues whose runtime drives the coroutine wait, and https
  * exchanges stall after the TLS handshake outright under the
  * `Workerman\Events\Swoole` adapter (the estate event-loop TLS law — host
  * idiom phlix-server src/Common/Http/EventLoopTls.php, in-plugin precedent
@@ -71,12 +71,28 @@ final class HttpClient implements HttpClientInterface
     private $asyncClientFactory;
 
     /**
-     * One sleep step of the cooperative wait. Production is usleep; the
-     * deadline math never trusts it — it is measured on hrtime.
+     * One sleep step of the cooperative wait's non-coroutine leg. The
+     * coroutine venue rendezvouses on the Channel pop instead
+     * [musicbrainz-027], so this seam drives only the scripted test door;
+     * the default is usleep. The deadline math never trusts it — it is
+     * measured on the clock seam below.
      *
      * @var callable(int): void
      */
     private $asyncWaitSleeper;
+
+    /**
+     * The cooperative wait's monotonic clock in nanoseconds
+     * [musicbrainz-065]: production is hrtime(true), and the deadline is
+     * measured through this seam so a test can bound the give-up on the
+     * loop's own clock reads instead of on wall-clock scheduling headroom
+     * (a loaded bench may delay the loop's next iteration arbitrarily —
+     * only the clock the loop reads can prove it gave up on the deadline,
+     * never too early and never more than one read late).
+     *
+     * @var callable(): int
+     */
+    private $asyncWaitClock;
 
     /**
      * Transport-layer diagnostic emit seam [phlix-musicbrainz-051]: receives
@@ -126,13 +142,17 @@ final class HttpClient implements HttpClientInterface
      *   Test seam for the async transport's diagnostic line
      *   [phlix-musicbrainz-051]; production passes nothing and gets an
      *   error_log write per event.
+     * @param (callable(): int)|null $asyncWaitClock
+     *   Test seam for the cooperative wait's monotonic clock in ns
+     *   [musicbrainz-065]; production passes nothing and reads hrtime.
      */
     public function __construct(
         int $timeout = 15,
         ?callable $asyncClientFactory = null,
         ?callable $asyncWaitSleeper = null,
         bool $allowLoopbackHttp = false,
-        ?callable $transportLogSink = null
+        ?callable $transportLogSink = null,
+        ?callable $asyncWaitClock = null
     ) {
         $this->timeout = $timeout;
         $this->asyncSeamInjected = $asyncClientFactory !== null;
@@ -150,6 +170,8 @@ final class HttpClient implements HttpClientInterface
             ?? static function (int $microseconds): void {
                 usleep($microseconds);
             };
+        $this->asyncWaitClock = $asyncWaitClock
+            ?? static fn (): int => hrtime(true);
     }
 
     /**
@@ -297,12 +319,12 @@ final class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Whether the cooperative wait can wake on the current venue: it spins on
-     * {@see self::$asyncWaitSleeper} (usleep), which only yields to the event
-     * loop when the runtime hooks sleep — the coroutine-carrying Swoole venue
-     * (the wait path's own comment below states the same contract) — and not
-     * at all for https exchanges under that adapter, which die in the TLS
-     * handshake stall and reroute to the bounded blocking leg.
+     * Whether the cooperative wait can complete on the current venue: the
+     * wait suspends on the Channel pop [musicbrainz-027], which only wakes
+     * where the runtime drives coroutines — the coroutine-carrying Swoole
+     * venue (the wait path's own comment below states the same contract) —
+     * and not at all for https exchanges under that adapter, which die in
+     * the TLS handshake stall and reroute to the bounded blocking leg.
      */
     private function cooperativeWaitCompletes(string $url): bool
     {
@@ -423,8 +445,18 @@ final class HttpClient implements HttpClientInterface
                 ],
             ],
         ]);
+        // [musicbrainz-027]: in the admissible venue the rendezvous is a
+        // capacity-1 coroutine channel — constructed only inside a live
+        // coroutine (Channel's whole API is coroutine-only, SV-0.4) and only
+        // where the class actually exists: ext-swoole is absent on CI benches,
+        // where the bootstrap's venue double aliases Swoole\Coroutine alone,
+        // so the scripted seam drives the sleeper leg below instead.
+        $channel = self::inCoroutineContext() && class_exists(\Swoole\Coroutine\Channel::class)
+            ? new \Swoole\Coroutine\Channel(1)
+            : null;
+
         $client->request($url, $request + [
-            'success' => function ($response) use (&$state, $maxResponseBytes, $url): void {
+            'success' => function ($response) use (&$state, $channel, $maxResponseBytes, $url): void {
                 if ($state['abandoned'] || $state['done']) {
                     // Late arrival on an exchange whose caller already gave
                     // up (M-MUSICBRAINZ-35), or that the other callback
@@ -450,6 +482,7 @@ final class HttpClient implements HttpClientInterface
                     if ($maxResponseBytes > 0 && self::overBudget($declared, $body, $maxResponseBytes)) {
                         $state['response'] = HttpResponse::contentTooLarge();
                         $state['done'] = true;
+                        $this->signalWait($channel);
 
                         return;
                     }
@@ -469,8 +502,10 @@ final class HttpClient implements HttpClientInterface
                     $state['done'] = true;
                     $this->reportTransportEvent('MusicBrainz: async success callback threw', $url, $cause);
                 }
+
+                $this->signalWait($channel);
             },
-            'error' => function ($exception) use (&$state, $url): void {
+            'error' => function ($exception) use (&$state, $channel, $url): void {
                 if ($state['abandoned'] || $state['done']) {
                     // Same inertness law as the success leg: a late or
                     // duplicate arrival on a completed exchange changes
@@ -493,21 +528,48 @@ final class HttpClient implements HttpClientInterface
                     ? $exception
                     : new \RuntimeException('async error callback received a non-throwable cause');
                 $this->reportTransportEvent('MusicBrainz: async transport error', $url, $cause);
+                $this->signalWait($channel);
             },
         ]);
 
-        // Cooperative wait (M-MUSICBRAINZ-35) — the venue gate in
-        // {@see self::selectsAsyncTransport()} guarantees this spin only
-        // ever runs where the sleep is runtime-hooked (Swoole-loop coroutine)
-        // or under the scripted test seam, so it yields to the event loop and
-        // other worker tasks keep making progress. The deadline is ABSOLUTE
-        // on the monotonic clock the API layer's pacing already uses:
+        // Cooperative wait (M-MUSICBRAINZ-35) — the deadline is ABSOLUTE on
+        // the monotonic clock seam the API layer's pacing already uses:
         // counting iterations at a nominal 1 ms made the real wait a function
         // of sleep/wakeup latency — it could run far longer than timeout + 1s
         // in a busy worker (or return early where usleep returns instantly).
-        $deadlineNs = hrtime(true) + ($this->timeout + 1) * 1000000000;
-        while ($state['done'] === false && hrtime(true) < $deadlineNs) {
-            ($this->asyncWaitSleeper)(1000);
+        // [musicbrainz-065]: the reads go through the seam so the give-up can
+        // be bounded on what the loop itself sees, not on wall-clock
+        // scheduling headroom.
+        $deadlineNs = ($this->asyncWaitClock)() + ($this->timeout + 1) * 1000000000;
+
+        if ($channel !== null) {
+            // [musicbrainz-027] the estate idiom (server AGENTS
+            // no-busy-poll law, canonical shape in
+            // phlix-server src/Media/Metadata/MetadataHttpClient.php): the
+            // completion callbacks push onto the capacity-1 channel and
+            // pop() SUSPENDS this coroutine until a push or the deadline —
+            // the wait yields to the scheduler instead of hammering it with
+            // 1 ms sleeps. The channel is deliberately never closed: an
+            // arrival that settles after the pop expired lands on the
+            // abandoned exchange's inert callbacks (the $state['abandoned']
+            // gate above) and, in the race window between pop's expiry and
+            // the abandonment below, on a channel nobody reads — dropped
+            // silently, costing nothing.
+            $remainingNs = $deadlineNs - ($this->asyncWaitClock)();
+            if ($state['done'] === false && $remainingNs > 0) {
+                $channel->pop((float) ($remainingNs / 1000000000));
+            }
+        } else {
+            // Non-coroutine leg: reachable only through the scripted test
+            // seam door (M-MUSICBRAINZ-35) — the venue gate in
+            // {@see self::selectsAsyncTransport()} holds every production
+            // dispatch out of here, and a Channel pop outside a coroutine is
+            // a false timeout (SV-0.4), so the sleeper seam is what the bench
+            // drives the deadline through. The dead-in-production status of
+            // this arm is exactly the scope musicbrainz-027 records.
+            while ($state['done'] === false && ($this->asyncWaitClock)() < $deadlineNs) {
+                ($this->asyncWaitSleeper)(1000);
+            }
         }
 
         if ($state['done'] === false) {
@@ -520,6 +582,33 @@ final class HttpClient implements HttpClientInterface
         }
 
         return $state['response'];
+    }
+
+    /**
+     * Wake the cooperative wait [musicbrainz-027]: one push on the
+     * exchange's capacity-1 channel, after the state is already committed —
+     * a woken pop always observes the completed exchange. The completion
+     * legs are mutually exclusive (the $state['done'] / $state['abandoned']
+     * gates above), so the channel is fed at most once per exchange and the
+     * push can never block a dispatch context. The emit is best-effort by
+     * the same law as {@see self::reportTransportEvent()}: a signal that
+     * cannot land (a venue where the push is not coroutine-valid) must never
+     * escape into the library's dispatch, and costs at most the pop's own
+     * deadline — the response value is already stored when the push is
+     * attempted, so the wait simply runs out on the clock instead of losing
+     * the exchange.
+     */
+    private function signalWait(?\Swoole\Coroutine\Channel $channel): void
+    {
+        if ($channel === null) {
+            return;
+        }
+
+        try {
+            $channel->push(true);
+        } catch (\Throwable $signal) {
+            unset($signal);
+        }
     }
 
     /**
