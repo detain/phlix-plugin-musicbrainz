@@ -128,6 +128,13 @@ Dev toolchain: PHPUnit 12 (attribute-based `#[DataProvider]`; PHPUnit 13 needs P
 Requirements:
 
 - PHP >= 8.3 (the `php` requirement in `composer.json`).
+- Phlix server: `plugin.json` declares a `phlix_min_server_version` floor of
+  `1.2.0`. Auto-enrichment is master-only: it requires a server build
+  containing `9c111546` (per-item `MediaItemAdded` dispatch during scans —
+  the event this plugin's queue listens for) and `73b51cdb` (boot-time
+  plugin activation via `onWorkerStart`). Both landed on master as of
+  2026-07-21 and no v1.2.x tag (`v1.2.0`–`v1.2.3`) carries them, so on
+  tagged releases items are not enriched automatically as they are scanned.
 - `ext-curl` and `ext-mbstring`, both declared in `composer.json`. curl is
   the documented CLI/test fallback transport only; inside the resident
   Workerman server process the plugin uses the host's `Workerman\Http\Client`
