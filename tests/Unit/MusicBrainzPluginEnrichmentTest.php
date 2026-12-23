@@ -447,6 +447,39 @@ final class MusicBrainzPluginEnrichmentTest extends TestCase
     }
 
     /**
+     * phlix-musicbrainz-025 (S-mb-019): the 512-codepoint cap counts ACROSS
+     * newlines, not up to the first one. Without the `s` modifier `.` refuses
+     * \n, so a multi-line raw tag value reached the enricher truncated to its
+     * first line — a 601-codepoint value with a newline at offset 200 was
+     * silently clipped to 200. Pinned through reflection because stringMeta
+     * is the plugin's private boundary parse.
+     */
+    public function testStringMetaCapCountsCodepointsAcrossNewlines(): void
+    {
+        $cap = new \ReflectionMethod(MusicBrainzPlugin::class, 'stringMeta');
+
+        // 200 + newline + 400 = 601 codepoints: past the cap, with the first
+        // line alone nowhere near it.
+        $value = str_repeat('a', 200) . "\n" . str_repeat('b', 400);
+
+        $parsed = $cap->invoke(null, $value);
+
+        $this->assertNotNull($parsed);
+        $this->assertSame(512, mb_strlen($parsed), 'The cap must count codepoints across the newline.');
+        $this->assertStringContainsString("\n", $parsed, 'The newline itself must survive the slice.');
+        $this->assertSame(mb_substr($value, 0, 512), $parsed, 'The slice is the first 512 codepoints of the raw value.');
+
+        // Codepoints, not bytes: 2 + 600 multibyte characters past the cap.
+        $multibyte = 'x' . "\n" . str_repeat('é', 600);
+
+        $parsed = $cap->invoke(null, $multibyte);
+
+        $this->assertNotNull($parsed);
+        $this->assertSame(512, mb_strlen($parsed), 'The cap binds at 512 codepoints.');
+        $this->assertGreaterThan(512, strlen($parsed), '...however many bytes that is.');
+    }
+
+    /**
      * M-MUSICBRAINZ-12 (drain guard): a throw inside enrichItem must abort
      * only the one item. drainOne() swallows+logs and reports the dispatch,
      * so the Workerman timer chain survives a poisoned item.

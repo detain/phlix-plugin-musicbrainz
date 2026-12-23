@@ -592,8 +592,12 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
             return null;
         }
 
-        // Cap the search term; prefer a UTF-8-safe codepoint slice.
-        if (preg_match('/^.{0,512}/u', $value, $match) === 1) {
+        // Cap the search term; prefer a UTF-8-safe codepoint slice. The `s`
+        // modifier is load-bearing: without it `.` refuses line breaks and the
+        // cap silently becomes "everything up to the first newline", so a
+        // multi-line tag value reached the enricher as only its first line.
+        // With it the slice is 512 codepoints counted across the newlines.
+        if (preg_match('/^.{0,512}/us', $value, $match) === 1) {
             return $match[0];
         }
 
