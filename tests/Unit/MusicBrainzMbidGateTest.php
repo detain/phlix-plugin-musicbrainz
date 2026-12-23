@@ -168,10 +168,20 @@ final class MusicBrainzMbidGateTest extends TestCase
 
     public function testUppercaseHexMbidIsAccepted(): void
     {
-        $client = new class () implements HttpClientInterface {
+        // The shape gate (MBID_PATTERN, /i) must accept an uppercase MBID and
+        // dial the transport. ws/2 answers in canonical lowercase, so the fake
+        // returns the lowercase spelling of the SAME UUID — which also proves
+        // the store-path id comparison (musicbrainz-038) is case-insensitive:
+        // an uppercase request against the lowercase answer is a legitimate
+        // match, not a wrong-entity decline.
+        $client = new class (self::RELEASE_MBID) implements HttpClientInterface {
+            public function __construct(private readonly string $mbid)
+            {
+            }
+
             public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
             {
-                return HttpResponse::fromBody(json_encode(['id' => 'x', 'title' => 'Heroes']) ?: '');
+                return HttpResponse::fromBody(json_encode(['id' => $this->mbid, 'title' => 'Heroes']) ?: '');
             }
         };
 

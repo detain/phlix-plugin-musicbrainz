@@ -859,7 +859,9 @@ final class MusicBrainzApi
      *   error answers (the 404 miss excepted) at the funnel; invalid JSON
      *   at the decode site in get(), where an ok 2xx body that will not
      *   parse speaks once after the funnel has already returned quietly
-     *   (phlix-musicbrainz-007).
+     *   (phlix-musicbrainz-007). A body whose top-level `id` is not the
+     *   requested MBID is treated as one more failed exchange — declined,
+     *   never memoized (musicbrainz-038).
      *
      * @since 0.4.0 the default include vocabulary is live-verified: ws/2
      * rejects `genre` (singular) with HTTP 400 "genre is not a valid inc
@@ -886,7 +888,7 @@ final class MusicBrainzApi
             'inc' => implode('+', $inc),
         ]);
 
-        if (!self::hasEntityId($response)) {
+        if (!self::hasMatchingEntityId($response, $mbid)) {
             return null;
         }
 
@@ -919,7 +921,9 @@ final class MusicBrainzApi
      *   transport error) — indistinguishable at this boundary
      *   (M-MUSICBRAINZ-04); transport/JSON failures are logged. A successful
      *   verdict is retained by the bounded result memo (phlix-musicbrainz-005);
-     *   a null verdict is never stored and re-pays the lookup.
+     *   a null verdict is never stored and re-pays the lookup. A body whose
+     *   top-level `id` is not the requested MBID is declined, never memoized
+     *   (musicbrainz-038).
      */
     public function getRelease(string $mbid, array $inc = []): ?array
     {
@@ -941,7 +945,7 @@ final class MusicBrainzApi
 
         $response = $this->get("/release/{$mbid}", $query);
 
-        if (!self::hasEntityId($response)) {
+        if (!self::hasMatchingEntityId($response, $mbid)) {
             return null;
         }
 
@@ -961,7 +965,9 @@ final class MusicBrainzApi
      *   JSON, transport error) — indistinguishable at this boundary
      *   (M-MUSICBRAINZ-04); transport/JSON failures are logged. A successful
      *   verdict is retained by the bounded result memo (phlix-musicbrainz-005);
-     *   a null verdict is never stored and re-pays the lookup.
+     *   a null verdict is never stored and re-pays the lookup. A body whose
+     *   top-level `id` is not the requested MBID is declined, never memoized
+     *   (musicbrainz-038).
      */
     public function getRecording(string $mbid, array $inc = ['artist-rels', 'releases']): ?array
     {
@@ -980,7 +986,7 @@ final class MusicBrainzApi
             'inc' => implode('+', $inc),
         ]);
 
-        if (!self::hasEntityId($response)) {
+        if (!self::hasMatchingEntityId($response, $mbid)) {
             return null;
         }
 
@@ -1532,17 +1538,23 @@ final class MusicBrainzApi
     }
 
     /**
-     * A resource response is only trusted when it carries a non-empty string
-     * `id` — the same law the old inline existence check expressed, now a
-     * named predicate (M-MUSICBRAINZ-18).
+     * A resource response is only trusted when its top-level `id` IS the
+     * requested MBID — the M-MUSICBRAINZ-18 non-empty-string existence law
+     * sharpened to equality (musicbrainz-038): a wrong-entity body (a
+     * compromised hop or an upstream error answering with someone else's
+     * document) must never be memoized under the requested key nor served
+     * to callers; it collapses to null like any other failed exchange
+     * (M-MUSICBRAINZ-04). The comparison is case-insensitive because
+     * MBID_PATTERN admits both spellings of the same UUID while ws/2
+     * answers in canonical lowercase.
      *
      * @param array<array-key, mixed> $response
      */
-    private static function hasEntityId(array $response): bool
+    private static function hasMatchingEntityId(array $response, string $mbid): bool
     {
         $id = $response['id'] ?? null;
 
-        return is_string($id) && $id !== '';
+        return is_string($id) && strcasecmp($id, $mbid) === 0;
     }
 
     /**

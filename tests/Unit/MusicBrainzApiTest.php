@@ -627,6 +627,156 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertSame('Test Artist', $result['name']);
     }
 
+    /**
+     * musicbrainz-038: a wrong-entity body — an ok 2xx whose top-level `id`
+     * is a DIFFERENT valid MBID than the one requested (a compromised hop or
+     * an upstream error answering with someone else's document) — must be
+     * declined outright: null back to the caller and NOTHING taken into the
+     * result memo under the requested key. The old hasEntityId law only
+     * checked non-empty, so such a body memoized for the full TTL.
+     */
+    public function testGetArtistWrongEntityIdDeclinesMemoAndReturnsNull(): void
+    {
+        $requested = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $impostor = '46e86bb0-da81-fc70-4f3a-17ae0ab7c8e2';
+        $client = new class ($impostor) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function __construct(private readonly string $impostor)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $this->impostor,
+                    'name' => 'Impostor Artist',
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $result = $api->getArtist($requested);
+
+        $this->assertNull($result, 'A body whose id is not the requested MBID is declined.');
+        $this->assertSame([], $this->resultMemoStore(), 'The wrong-entity verdict is never memoized.');
+
+        $api->getArtist($requested);
+        $this->assertCount(2, $client->urls, 'Declined verdicts re-pay; the memo never armed.');
+    }
+
+    public function testGetReleaseWrongEntityIdDeclinesMemoAndReturnsNull(): void
+    {
+        $requested = '46e86bb0-da81-fc70-4f3a-17ae0ab7c8e2';
+        $impostor = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $client = new class ($impostor) implements HttpClientInterface {
+            public function __construct(private readonly string $impostor)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $this->impostor,
+                    'title' => 'Impostor Album',
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $result = $api->getRelease($requested);
+
+        $this->assertNull($result, 'A release body whose id is not the requested MBID is declined.');
+        $this->assertSame([], $this->resultMemoStore(), 'The wrong-entity verdict is never memoized.');
+    }
+
+    public function testGetRecordingWrongEntityIdDeclinesMemoAndReturnsNull(): void
+    {
+        $requested = '1a1b1c1d-2e3f-4a5b-6c7d-8e9f0a1b2c3d';
+        $impostor = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $client = new class ($impostor) implements HttpClientInterface {
+            public function __construct(private readonly string $impostor)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $this->impostor,
+                    'title' => 'Impostor Recording',
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $result = $api->getRecording($requested);
+
+        $this->assertNull($result, 'A recording body whose id is not the requested MBID is declined.');
+        $this->assertSame([], $this->resultMemoStore(), 'The wrong-entity verdict is never memoized.');
+    }
+
+    /**
+     * musicbrainz-038, the acceptance leg the card names: a legitimate match
+     * is unaffected. MBID_PATTERN admits both spellings of the same UUID while
+     * ws/2 answers in canonical lowercase, so the comparison is case-
+     * insensitive — an uppercase request against the lowercase answer still
+     * memoizes and serves. A missing/empty id on the entity store path is
+     * declined too (the M-MUSICBRAINZ-18 non-empty law is subsumed).
+     */
+    public function testGetArtistIdCaseMatchIsAcceptedAndMemoized(): void
+    {
+        $requested = '54736453-1283-7EB6-02AB-1BAE8501EE4C';
+        $canonical = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $client = new class ($canonical) implements HttpClientInterface {
+            /** @var list<string> */
+            public array $urls = [];
+
+            public function __construct(private readonly string $canonical)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                $this->urls[] = $url;
+
+                return HttpResponse::fromBody((string) json_encode([
+                    'id' => $this->canonical,
+                    'name' => 'Case Match Artist',
+                ]));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $result = $api->getArtist($requested);
+
+        $this->assertNotNull($result, 'A case-differing but identical MBID is a legitimate match.');
+        $this->assertSame($canonical, $result['id']);
+        $this->assertCount(1, $this->resultMemoStore(), 'The matched verdict arms the memo.');
+
+        $api->getArtist($requested);
+        $this->assertCount(1, $client->urls, 'The second lookup answers from the memo, zero HTTP.');
+    }
+
+    public function testGetArtistMissingEntityIdIsDeclined(): void
+    {
+        $requested = '54736453-1283-7eb6-02ab-1bae8501ee4c';
+        $client = new class implements HttpClientInterface {
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                return HttpResponse::fromBody((string) json_encode(['name' => 'Idless Body']));
+            }
+        };
+
+        $api = new MusicBrainzApi($client, 'Test/1.0 (test@example.com)', 0);
+        $result = $api->getArtist($requested);
+
+        $this->assertNull($result, 'A body with no id is declined (M-MUSICBRAINZ-18 subsumed).');
+        $this->assertSame([], $this->resultMemoStore());
+    }
+
     public function testGetCoverArtReturnsNullOnFailure(): void
     {
         $httpClient = new class implements HttpClientInterface {
