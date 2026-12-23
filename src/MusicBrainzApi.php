@@ -75,6 +75,17 @@ final class MusicBrainzApi
     private const JSON_MAX_DEPTH = 64;
 
     /**
+     * [musicbrainz-026] Hard cap on the number of entity rows one decoded
+     * list may carry (FUZZ-001/PERF-006): the 16 MiB JSON budget still
+     * admits ~10^5 tiny rows and every downstream leg walks the whole list,
+     * so the parsed list is bounded at the decode boundary. 1000 is orders
+     * of magnitude above any legitimate ws/2 reply (the API itself refuses
+     * limit > 100); rows beyond the cap are dropped, and the dropped tail
+     * is counted and logged.
+     */
+    private const MAX_DECODE_ROWS = 1000;
+
+    /**
      * Maximum Location hops fetchImage() will walk for one cover image.
      * Matches the transport's previous auto-follow budget (3) so legit CAA
      * chains keep working while a cycling/unbounded chain is refused at a
@@ -859,7 +870,7 @@ final class MusicBrainzApi
             'fmt' => 'json',
         ]);
 
-        return self::decodeRows($response['artists'] ?? null);
+        return $this->decodeRows($response['artists'] ?? null);
     }
 
     /**
@@ -878,7 +889,7 @@ final class MusicBrainzApi
             'fmt' => 'json',
         ]);
 
-        return self::decodeRows($response['releases'] ?? null);
+        return $this->decodeRows($response['releases'] ?? null);
     }
 
     /**
@@ -897,7 +908,7 @@ final class MusicBrainzApi
             'fmt' => 'json',
         ]);
 
-        return self::decodeRows($response['recordings'] ?? null);
+        return $this->decodeRows($response['recordings'] ?? null);
     }
 
     /**
@@ -1090,7 +1101,7 @@ final class MusicBrainzApi
         if ($memo !== null) {
             // Re-parse through the row boundary: the memo pool is shared
             // with entity verdicts, and the typed law lives in one place.
-            return self::decodeRows($memo);
+            return $this->decodeRows($memo);
         }
 
         try {
@@ -1112,7 +1123,7 @@ final class MusicBrainzApi
                 return null;
             }
 
-            $images = self::decodeRows($data['images']);
+            $images = $this->decodeRows($data['images']);
             if ($images !== []) {
                 $this->resultMemoStore($memoKey, $images);
             }
@@ -1590,9 +1601,15 @@ final class MusicBrainzApi
      * not an array of objects drops row-by-row (hostile shapes degrade, they
      * never flow into persistence).
      *
+     * musicbrainz-026: the accepted list is additionally capped at
+     * MAX_DECODE_ROWS — the byte budget bounds the document, this bounds
+     * the row multiplicity every downstream leg walks (selectBestRecording
+     * scrubs the whole list per leg). Rows beyond the cap are dropped and
+     * the dropped tail is counted and logged once.
+     *
      * @return list<array<array-key, mixed>>
      */
-    private static function decodeRows(mixed $rows): array
+    private function decodeRows(mixed $rows): array
     {
         if (!is_array($rows)) {
             return [];
@@ -1603,6 +1620,15 @@ final class MusicBrainzApi
             if (is_array($row)) {
                 $list[] = $row;
             }
+        }
+
+        if (count($list) > self::MAX_DECODE_ROWS) {
+            $dropped = count($list) - self::MAX_DECODE_ROWS;
+            $list = array_slice($list, 0, self::MAX_DECODE_ROWS);
+            $this->logger->warning('MusicBrainz: refused oversized row list (decode row cap)', [
+                'cap' => self::MAX_DECODE_ROWS,
+                'dropped_rows' => $dropped,
+            ]);
         }
 
         return $list;

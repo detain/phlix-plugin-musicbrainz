@@ -26,6 +26,32 @@ use Psr\Log\NullLogger;
  */
 final class MetadataEnricher
 {
+    /**
+     * [musicbrainz-066] Date grammar law (FUZZ-003): MusicBrainz date
+     * fields are YYYY[-MM[-DD]]; the shape was docblock-only, so an edit-
+     * mask string like '20xx-xx-xx' persisted verbatim. A date now survives
+     * only when it matches this grammar, else null. Anchored with \A…\z —
+     * not ^…$ — for the same reason ISRC_PATTERN is: PCRE's `$` also
+     * matches before a trailing newline (strValue scrubs Cc bytes, but the
+     * anchor must not lean on the scrubber).
+     */
+    private const DATE_PATTERN = '/\A\d{4}(-\d{2}(-\d{2})?)?\z/';
+
+    /**
+     * [musicbrainz-067] Longest digit string intField accepts (FUZZ-004):
+     * PHP_INT_MAX is 19 digits and its leading digit is 9, so an 18-digit
+     * run is the widest that can never overflow the cast; anything longer
+     * saturates to PHP_INT_MAX and is refused as junk.
+     */
+    private const MAX_INT_DIGITS = 18;
+
+    /**
+     * [musicbrainz-068] Media rows mediaFormat() scans at most (FUZZ-005):
+     * the first-N house cap, same posture as nameList()'s 50-item bound —
+     * no real release carries more than a handful of media.
+     */
+    private const MEDIA_FORMAT_MAX_ROWS = 50;
+
     private MusicBrainzApi $api;
     private MusicBrainzSettings $settings;
     private LoggerInterface $logger;
@@ -516,7 +542,7 @@ final class MetadataEnricher
         return [
             'mbid' => self::mbidField($release, 'id'),
             'title' => self::strField($release, 'title'),
-            'date' => self::strField($release, 'date', 32),
+            'date' => self::dateField($release, 'date'),
             'country' => self::strField($release, 'country', 16),
             'barcode' => self::strField($release, 'barcode', 64),
             'label' => self::strField($labelEntity, 'name') ?? self::strField($labelInfo, 'name'),
@@ -548,7 +574,16 @@ final class MetadataEnricher
     {
         $media = $release['media'] ?? null;
         if (is_array($media)) {
+            $scanned = 0;
             foreach ($media as $medium) {
+                // musicbrainz-068: bounded first-N scan — a hostile release
+                // can no longer make this walk every row of a 16 MiB media
+                // array looking for a format that never appears.
+                if ($scanned >= self::MEDIA_FORMAT_MAX_ROWS) {
+                    break;
+                }
+                $scanned++;
+
                 if (!is_array($medium)) {
                     continue;
                 }
@@ -595,8 +630,8 @@ final class MetadataEnricher
             'sort_name' => self::strField($artist, 'sort-name'),
             'type' => self::strField($artist, 'type', 64),
             'country' => self::strField($artist, 'country', 16),
-            'begin_date' => self::strField($lifeSpan, 'begin', 32),
-            'end_date' => self::strField($lifeSpan, 'end', 32),
+            'begin_date' => self::dateField($lifeSpan, 'begin'),
+            'end_date' => self::dateField($lifeSpan, 'end'),
             'ended' => is_bool($lifeSpan['ended'] ?? null) ? $lifeSpan['ended'] : null,
             'begin_area' => self::strField($beginArea, 'name'),
             'end_area' => self::strField($endArea, 'name'),
@@ -701,6 +736,21 @@ final class MetadataEnricher
     }
 
     /**
+     * Parse a remote date field: the scrubbed value must also satisfy the
+     * YYYY[-MM[-DD]] grammar ({@see self::DATE_PATTERN}) or it is junk and
+     * becomes null (musicbrainz-066) — malformed edit-mask shapes are never
+     * persisted as dates.
+     *
+     * @param array<array-key, mixed> $row
+     */
+    private static function dateField(array $row, string $key): ?string
+    {
+        $value = self::strField($row, $key, 32);
+
+        return $value !== null && preg_match(self::DATE_PATTERN, $value) === 1 ? $value : null;
+    }
+
+    /**
      * Parse a remote MBID field: the value must pass the canonical UUID
      * shape gate (MusicBrainzApi::MBID_PATTERN) or it is junk and becomes
      * null — a hostile response-echoed id is never persisted or fed back
@@ -716,18 +766,31 @@ final class MetadataEnricher
     }
 
     /**
-     * Parse a remote numeric field to int (null when not numeric).
+     * Parse a remote numeric field to int.
+     *
+     * musicbrainz-067: the old gate was is_numeric, which admits scientific
+     * notation ('1e400') and thousand-digit strings — both cast saturate to
+     * PHP_INT_MAX, and a saturated duration_ms outranks every real
+     * recording in selectBestRecording's distance score. The belt: real
+     * ints pass verbatim; strings must be plain digits (ctype_digit) no
+     * longer than MAX_INT_DIGITS. Floats, scientific notation, signs and
+     * overlong digit runs are junk and become null.
      *
      * @param array<array-key, mixed> $row
      */
     private static function intField(array $row, string $key): ?int
     {
         $value = $row[$key] ?? null;
-        if (is_bool($value) || !is_scalar($value) || !is_numeric($value)) {
-            return null;
+
+        if (is_int($value)) {
+            return $value;
         }
 
-        return (int)$value;
+        if (is_string($value) && strlen($value) <= self::MAX_INT_DIGITS && ctype_digit($value)) {
+            return (int)$value;
+        }
+
+        return null;
     }
 
     /**
