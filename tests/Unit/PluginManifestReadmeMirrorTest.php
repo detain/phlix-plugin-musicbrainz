@@ -139,4 +139,64 @@ final class PluginManifestReadmeMirrorTest extends TestCase
             'The manifest link fields must stay rendered in the README (below the table).'
         );
     }
+
+    /**
+     * musicbrainz-023 UA-parity arm: the User-Agent default's version
+     * literal lives on three surfaces — the plugin.json `user_agent`
+     * default, the MusicBrainzSettings::DEFAULT_USER_AGENT constant and the
+     * README settings-table Default cell — and a version bump must move all
+     * three together. The Description-cell mirror never looked at the
+     * Default column, so the README cell could silently stale out. Compare
+     * the literal across all three surfaces: a mutation on any one of them
+     * reddens this arm.
+     */
+    public function testUserAgentDefaultIsIdenticalAcrossAllThreeSurfaces(): void
+    {
+        $manifestDefault = $this->manifestSettings()['user_agent']['default'] ?? null;
+        $this->assertIsString($manifestDefault);
+
+        $this->assertSame(
+            MusicBrainzSettings::DEFAULT_USER_AGENT,
+            $manifestDefault,
+            'The plugin.json user_agent default must equal the single-source constant.'
+        );
+
+        $rows = $this->readmeDefaultCells();
+        $this->assertArrayHasKey('user_agent', $rows, 'README settings table must carry a user_agent row.');
+
+        $readmeDefault = $rows['user_agent'];
+        $this->assertSame(
+            '`' . MusicBrainzSettings::DEFAULT_USER_AGENT . '`',
+            $readmeDefault,
+            'The README user_agent Default cell must show the full constant verbatim in backticks — '
+            . 'no ellipsis truncation (the literal is load-bearing for the :// gate and version parity).'
+        );
+    }
+
+    /**
+     * Parse the README "## Settings" markdown table into key => Default cell
+     * (column 3, backticks included, untrimmed of nothing else).
+     *
+     * @return array<string, string>
+     */
+    private function readmeDefaultCells(): array
+    {
+        $readme = (string)file_get_contents(self::README);
+        $rows = [];
+
+        foreach (preg_split('/\R/', $readme) ?: [] as $line) {
+            if (!preg_match('/^\|\s*`([a-z_]+)`\s*\|/', $line, $m)) {
+                continue;
+            }
+
+            $cells = array_map(
+                static fn (string $cell): string => trim($cell),
+                explode('|', trim($line, '|'))
+            );
+            $this->assertCount(4, $cells, "Settings row for {$m[1]} must have 4 columns.");
+            $rows[$m[1]] = $cells[2];
+        }
+
+        return $rows;
+    }
 }

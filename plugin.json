@@ -48,7 +48,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Fetch album art",
-            "description": "Pull cover art via the Cover Art Archive. Optional; default on."
+            "description": "Detects cover art via the Cover Art Archive listing and stores an album_art presence marker; no image bytes are fetched or stored. Cover retrieval is available programmatically via getFrontCover(). Optional; default on."
         },
         "search_depth": {
             "type": "string",
@@ -56,7 +56,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Search depth",
-            "description": "How hard to search for matches: fast, normal or deep. Fast skips the release and artist fallback searches; normal also searches releases; deep also searches artists when no release match was found, costing extra requests. Optional; default normal."
+            "description": "How hard to search for matches: fast, normal or deep. Fast skips the release and artist fallback searches; normal also searches releases; deep additionally searches for the artist when the artist lookup returned nothing, costing extra requests. Optional; default normal."
         }
     }
 }
