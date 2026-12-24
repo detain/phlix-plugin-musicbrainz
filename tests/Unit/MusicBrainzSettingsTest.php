@@ -150,6 +150,50 @@ final class MusicBrainzSettingsTest extends TestCase
         $this->assertTrue($settings->isConfigured());
     }
 
+    /**
+     * [S-mb-011 / phlix-musicbrainz-037] The UA gate is no longer the bare
+     * '://' substring — that let unreachable junk ('http://x', 'https://',
+     * '://', single-label hosts) pass while the estate UA law's whole point
+     * is a contact MusicBrainz can actually reach. The gate now requires an
+     * https:// URL with a minimal two-label host grammar.
+     *
+     * @return array<string, array{string, bool}>
+     */
+    public static function contactUrlGateProvider(): array
+    {
+        return [
+            'cleartext junk passes old substring, must fail now' => ['Agent/1.0 (http://x)', false],
+            'cleartext real host must fail (unreachable contact posture)' => ['http://example.com/contact', false],
+            'scheme marker alone is junk' => ['Agent :// nothing', false],
+            'https without host is junk' => ['Agent/1.0 (https://)', false],
+            'single-label https host is refused by the minimal grammar' => ['https://internal', false],
+            'dots but no label before them' => ['https://.example.com', false],
+            'email-only UA (old law, still fails)' => ['TestAgent/1.0 (test@example.com)', false],
+            'bare text' => ['InvalidAgent', false],
+            'valid https contact' => ['ValidAgent/1.0 (https://example.com/contact)', true],
+            'valid with port and path' => ['ValidAgent/1.0 (https://example.org:8443/who)', true],
+            'valid subdomain, no path' => ['https://contact.example.co.uk', true],
+            'valid embedded in free text' => ['MyFork/2.0 see https://dev.example.io for contact', true],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('contactUrlGateProvider')]
+    public function testUserAgentGateRequiresHttpsAndMinimalHost(string $ua, bool $expected): void
+    {
+        $settings = new MusicBrainzSettings(enabled: true, userAgent: $ua);
+
+        $this->assertSame($expected, $settings->isConfigured(), "Gate verdict for UA '{$ua}'.");
+    }
+
+    public function testDefaultUserAgentPassesTheContactGate(): void
+    {
+        // The shipped default must never fail the gate it is documented to
+        // satisfy — the manifest default carries the project https URL.
+        $settings = new MusicBrainzSettings(enabled: true);
+
+        $this->assertTrue($settings->isConfigured());
+    }
+
     public function testToArray(): void
     {
         $settings = new MusicBrainzSettings(

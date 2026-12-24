@@ -371,10 +371,43 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      * Invoked periodically by the background drain timer; also callable
      * directly in tests.
      *
-     * @return bool True if an item was dispatched, false if throttled/empty.
+     * Declines must not consume the queue (phlix-musicbrainz-011): the
+     * configuration gate is checked BEFORE the dequeue, so a tick under a
+     * declining config (transient reconfigure, disabled plugin carrying a
+     * backlog) never pops a due item — the backlog stays intact and drains
+     * again once configuration recovers. A leg that hits a rate-limit park
+     * refusal (phlix-musicbrainz-014) head-reinserts its id with a bounded
+     * attempt count instead of collapsing it into an empty result.
+     *
+     * @return bool True if an item was dispatched, false if declined/throttled/empty.
      */
     public function drainOne(): bool
     {
+        // phlix-musicbrainz-011: pre-dequeue gate. The enrichItem() leg keeps
+        // its own gate for direct public-seam callers; the drain no longer
+        // feeds it items it knows will be declined. Same one-warning latch
+        // discipline as every other decline path (re-armed by configure()).
+        if (!$this->isConfigured()) {
+            if (!$this->enrichDeclineWarned) {
+                $this->enrichDeclineWarned = true;
+                $this->logger->warning(
+                    'MusicBrainz: drain declined; plugin is not configured, queued items '
+                    . 'stay pending until configuration recovers (needs enabled and a '
+                    . 'user_agent carrying a contact https URL). Further declines are not logged.'
+                );
+            }
+
+            // The idle law of phlix-musicbrainz-046 still applies: an armed
+            // tick that finds the queue EMPTY ends the backlog. A NON-empty
+            // queue under a decline keeps the timer armed — it is the only
+            // thing that will notice when the config recovers.
+            if ($this->drainTimerStarted && $this->queue->isEmpty()) {
+                $this->disarmDrainTimer();
+            }
+
+            return false;
+        }
+
         $itemId = $this->queue->dequeueDue();
         if ($itemId === null) {
             // phlix-musicbrainz-046: a tick that finds the queue EMPTY (as
@@ -390,6 +423,31 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
 
         try {
             $this->enrichItem($itemId);
+        } catch (MusicBrainzParkRefusal $refusal) {
+            // phlix-musicbrainz-014: a refused park is a retryable decline,
+            // not a failed leg — the item goes back at the head of the
+            // queue (bounded attempts) so the next tick retries it when the
+            // window clears. Runs BEFORE the finally block's completeLeg()
+            // so the requeued id is still stamped in-flight and the release
+            // lands on it correctly.
+            if ($this->queue->requeueHead($itemId)) {
+                $this->logger->warning(
+                    'MusicBrainz: enrichment leg hit a refused rate-limit park; item requeued for retry',
+                    [
+                        'media_item_id' => $itemId,
+                        'attempts' => $this->queue->attemptsFor($itemId),
+                        'error' => Log::logSafe($refusal->getMessage()),
+                    ]
+                );
+            } else {
+                $this->logger->error(
+                    'MusicBrainz: enrichment leg hit a refused rate-limit park; item dropped after bounded retries',
+                    [
+                        'media_item_id' => $itemId,
+                        'error' => Log::logSafe($refusal->getMessage()),
+                    ]
+                );
+            }
         } catch (\Throwable $throwable) {
             // A poisoned item (host DB hiccup, unexpected row shape) must abort
             // only its own leg: the Workerman timer chain that calls drainOne()
@@ -413,7 +471,11 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         // phlix-musicbrainz-046: dispatching the LAST pending id emptied the
         // queue — the same idle-tick law as the empty branch above, applied
         // right where the backlog actually ends so the timer never idles
-        // between the final leg and a hypothetical next tick.
+        // between the final leg and a hypothetical next tick. A refused leg
+        // that requeued its id leaves the queue NON-empty, so the timer
+        // stays armed and retries it; a refusal that exhausted the attempt
+        // bound dropped the item and disarms through this same arm when the
+        // backlog is truly over.
         if ($this->drainTimerStarted && $this->queue->isEmpty()) {
             $this->disarmDrainTimer();
         }

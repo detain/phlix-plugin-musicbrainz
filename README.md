@@ -51,7 +51,7 @@ All settings are optional — MusicBrainz is an open service, so no API key is r
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | boolean | `false` | Master on/off for MusicBrainz enrichment. Optional; default off. No API key needed — MusicBrainz is an open service. |
-| `user_agent` | string | `PhlixMusicBrainzPlugin/0.4.0 (https://github.com/detain/phlix-plugin-musicbrainz)` | Identifies Phlix to MusicBrainz (their policy REQUIRES a descriptive User-Agent with contact info). ENFORCED: enrichment only runs when the value contains a URL (the '://' substring) — an email-only UA fails the gate; the plugin declines to enqueue or enrich and logs one warning. Include a project/contact URL. Optional — the default is fine; customize if you run a fork. |
+| `user_agent` | string | `PhlixMusicBrainzPlugin/0.4.0 (https://github.com/detain/phlix-plugin-musicbrainz)` | Identifies Phlix to MusicBrainz (their policy REQUIRES a descriptive User-Agent with contact info). ENFORCED: enrichment only runs when the value carries a reachable contact URL — https:// plus a minimum two-label host; cleartext URLs like 'http://x' and other junk fail the gate, and so does an email-only UA; the plugin declines to enqueue or enrich and logs one warning. Include a project/contact URL. Optional — the default is fine; customize if you run a fork. |
 | `rate_limit_delay` | integer | `1100` | Minimum delay between MusicBrainz requests. Optional; default 1100 ms (MusicBrainz asks for no more than 1 request per second). Values below 1000 are raised to the 1000 ms ToS floor; values above 60000 are capped at the 60000 ms ceiling; values that are not positive whole numbers fall back to the 1100 ms default. |
 | `auto_enrich` | boolean | `true` | Automatically enrich music items as they are scanned. Enrichment runs through a throttled in-memory queue (one item per rate-limit interval, up to 10000 waiting), so large scans fill in gradually over the following intervals. The queue is not persisted: items still waiting when the plugin is disabled or the server restarts are dropped and are not retried. Optional; default on. |
 | `fetch_album_art` | boolean | `true` | Detects cover art via the Cover Art Archive listing and stores an album_art presence marker; no image bytes are fetched or stored. Cover retrieval is available programmatically via getFrontCover(). Optional; default on. |
@@ -154,10 +154,21 @@ a configurable delay (default 1100 ms) between all API calls, and
 `src/EnrichmentQueue.php` releases at most one queued item per interval (floor of
 1s) so the budget holds across a whole scan. Please configure a valid
 `user_agent` with contact information so MusicBrainz can reach you if there are
-issues. The gate is enforced, not advisory: a `user_agent` without a URL (the
-`://` substring) makes `isConfigured()` false — an email-only UA fails the gate;
-the plugin declines to enqueue or enrich and logs one warning. Put a project or contact URL
+issues. The gate is enforced, not advisory: `isConfigured()` requires a reachable
+contact URL — `https://` plus a minimum two-label host. A cleartext URL
+(`http://x`), schemeless junk and an email-only UA all fail the gate; the plugin
+declines to enqueue or enrich and logs one warning. Put a project or contact URL
 in the UA; add your email alongside it if you like.
+
+Declines and refusals do not consume the queue (phlix-musicbrainz-011/-014): a
+drain tick under a declining configuration pops nothing — queued items stay
+pending and drain again once configuration recovers. When a 429/503 backoff park
+cannot be honoured (the open window is longer than a non-coroutine caller may
+wait), the API refuses the park instead of freezing the worker, and the item is
+requeued at the head of the queue with a bounded attempt count — a third refused
+park without a dial drops the item like any other failed leg, with its own log
+line. A transient rate-limit climb therefore retries enrichment instead of
+forfeiting it silently.
 
 ## Development
 

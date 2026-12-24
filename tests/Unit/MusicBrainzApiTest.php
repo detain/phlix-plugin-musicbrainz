@@ -14,6 +14,7 @@ namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugin\MusicBrainz\MetadataEnricher;
 use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
+use Phlix\Plugin\MusicBrainz\MusicBrainzParkRefusal;
 use Phlix\Plugin\MusicBrainz\MusicBrainzSettings;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
@@ -1293,10 +1294,12 @@ final class MusicBrainzApiTest extends TestCase
      * PRODUCTION sleeper outside a coroutine, a park beyond slot-normal
      * pacing (here: an open backoff/Retry-After window under a pacing-
      * disabled delay 0) must be REFUSED, never raw-uslept — the old code
-     * froze the caller for ~500ms before dialing. The refusal collapses
-     * into the documented empty result (M-MUSICBRAINZ-04 law) with exactly
-     * one warning naming it, never reaches the transport, and consumes no
-     * pacing reservation; once the window clears the next exchange runs.
+     * froze the caller for ~500ms before dialing. [S-mb-011 /
+     * phlix-musicbrainz-014] the refusal is a RETRYABLE decline, not a
+     * failed exchange: it surfaces as the typed MusicBrainzParkRefusal
+     * instead of collapsing into the empty result (M-MUSICBRAINZ-04 covers
+     * every OTHER failure shape), never reaches the transport, and consumes
+     * no pacing reservation; once the window clears the next exchange runs.
      * The window is opened through the production 429 path and the clock
      * seam ages it out — no wall-clock dependence, no reflection.
      */
@@ -1338,10 +1341,15 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertSame(100000, $state['nextSlotHrMsByHost']['musicbrainz.org'], 'Delay 0 leaves the reservation at the dial slot.');
 
         $start = hrtime(true);
-        $result = $api->searchArtists('x');
-        $elapsedMs = (hrtime(true) - $start) / 1000000;
+        try {
+            $api->searchArtists('x');
+            $this->fail('A refused park must surface the typed retryable-decline exception.');
+        } catch (MusicBrainzParkRefusal $refusal) {
+            $elapsedMs = (hrtime(true) - $start) / 1000000;
+            $this->assertStringContainsString('refused outside coroutine context', $refusal->getMessage());
+            $this->assertStringContainsString('retry later', $refusal->getMessage());
+        }
 
-        $this->assertSame([], $result, 'A refused park collapses to the documented empty result.');
         $this->assertSame(1, $client->dialed, 'The refusal must fire before the transport.');
         $this->assertLessThan(
             100,
@@ -1354,18 +1362,19 @@ final class MusicBrainzApiTest extends TestCase
             'A refused exchange must not consume a pacing reservation — it defers.'
         );
 
-        $warnings = array_values(array_filter(
+        // phlix-musicbrainz-014: the refusal is NOT the collapse law's
+        // silent [] anymore — the typed throw carries it to the drain, so
+        // the get() funnel logs nothing for it (the drain speaks once).
+        $refusalWarnings = array_values(array_filter(
             $logger->records,
             static fn (array $r): bool => $r['level'] === 'warning'
                 && str_contains((string) ($r['context']['error'] ?? ''), 'refused')
         ));
         $this->assertCount(
-            1,
-            $warnings,
-            'Exactly one warning names the refusal (the opening 429 exchange carries its own, distinct).'
+            0,
+            $refusalWarnings,
+            'The refusal surfaces as the typed exception, never as a swallowed collapse warning.'
         );
-        $this->assertSame('MusicBrainz: API request failed', $warnings[0]['message']);
-        $this->assertStringContainsString('refused', (string) $warnings[0]['context']['error']);
 
         // Deferral, not death: once the seam clock passes the window the next
         // exchange runs and the reservation advances for the request that ran.

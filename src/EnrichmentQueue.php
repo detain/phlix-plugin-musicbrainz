@@ -59,6 +59,17 @@ final class EnrichmentQueue
     public const DEFAULT_IN_FLIGHT_WINDOW = 2;
 
     /**
+     * Bound on park-refusal requeues per item (phlix-musicbrainz-014): a
+     * refused leg head-reinserts its id so the item is retried when the
+     * backoff window clears, but an item that keeps hitting a refused park
+     * must not loop through the drain forever — after this many refusals
+     * without a dial the id is dropped like any other failed leg. A FRESH
+     * {@see self::enqueue()} of the same id restarts the budget (it is new
+     * user work, not the old retry).
+     */
+    public const MAX_REQUEUE_ATTEMPTS = 3;
+
+    /**
      * @var array<int, string> FIFO of pending media-item IDs, consumed from
      *      {@see self::$head} forward. A dispatch unsets its own entry instead
      *      of shifting the list (phlix-musicbrainz-045): surviving keys stay
@@ -82,6 +93,16 @@ final class EnrichmentQueue
 
     /** @var array<string, true> Dispatched ids whose legs have not completed. */
     private array $inFlight = [];
+
+    /**
+     * Park-refusal attempt counts per requeued id (phlix-musicbrainz-014):
+     * how many refused parks a leg has already spent this id. Cleared when
+     * the id leaves the queue after a real dial (success OR failure) or when
+     * a fresh enqueue restarts the budget.
+     *
+     * @var array<string, int>
+     */
+    private array $requeueAttempts = [];
 
     /** Monotonic timestamp (seconds) of the last dispatch, null if none yet. */
     private ?float $lastDispatchedAt = null;
@@ -142,6 +163,10 @@ final class EnrichmentQueue
 
         $this->queue[] = $itemId;
         $this->pending[$itemId] = true;
+        // phlix-musicbrainz-014: a fresh enqueue is NEW user work — it
+        // restarts the park-refusal budget rather than inheriting the
+        // counter of an earlier retry cycle for the same id.
+        unset($this->requeueAttempts[$itemId]);
 
         return true;
     }
@@ -230,7 +255,100 @@ final class EnrichmentQueue
 
         unset($this->inFlight[$itemId]);
 
+        // phlix-musicbrainz-014: a leg that ended in a park refusal requeued
+        // the id BEFORE this release (it is pending again) — its refusal
+        // budget must survive until the item actually leaves the queue. A
+        // leg that dialled (success OR genuine failure) consumed the item:
+        // its counter clears here.
+        if (!isset($this->pending[$itemId])) {
+            unset($this->requeueAttempts[$itemId]);
+        }
+
         return true;
+    }
+
+    /**
+     * Head-reinsert the id of a leg that hit a rate-limit park refusal
+     * (phlix-musicbrainz-014): the item goes back at the FRONT of the
+     * pending FIFO — the slot its own dispatch just freed below the head
+     * (phlix-musicbrainz-045 storage law) — so it is retried when the
+     * backoff window clears instead of being consumed by the refusal.
+     *
+     * The requeue is BOUNDED: after {@see self::MAX_REQUEUE_ATTEMPTS}
+     * refused parks without a dial the id is dropped like any other failed
+     * leg, so a permanently-unhonourable window cannot loop one item
+     * through the drain forever. The caller must invoke this BEFORE
+     * {@see self::completeLeg()} frees the window slot (the drain's catch
+     * runs before its finally), so a requeued id is still stamped in-flight
+     * here and the release lands on it correctly.
+     *
+     * @param string $itemId The dispatched id whose leg was refused.
+     *
+     * @return bool True if the item is pending again (requeued, or a fresh
+     *              duplicate already re-added it); false if it was dropped
+     *              (attempt bound reached, or the queue is at its cap).
+     */
+    public function requeueHead(string $itemId): bool
+    {
+        if ($itemId === '') {
+            return false;
+        }
+
+        $attempts = ($this->requeueAttempts[$itemId] ?? 0) + 1;
+
+        if ($attempts >= self::MAX_REQUEUE_ATTEMPTS) {
+            unset($this->requeueAttempts[$itemId]);
+
+            return false;
+        }
+
+        if (isset($this->pending[$itemId])) {
+            // A duplicate enqueue during the leg already booked the retry;
+            // carry the attempt count and leave the pending entry alone.
+            $this->requeueAttempts[$itemId] = $attempts;
+
+            return true;
+        }
+
+        if (count($this->queue) >= $this->maxSize) {
+            unset($this->requeueAttempts[$itemId]);
+
+            return false;
+        }
+
+        if ($this->queue === []) {
+            $this->queue = [$itemId];
+            $this->head    = 0;
+        } elseif ($this->head > 0) {
+            // The slot immediately below the head is the one this leg's
+            // dispatch unset; every slot below the head is free storage, so
+            // writing there and stepping the head back one keeps the keys
+            // contiguous (phlix-musicbrainz-045) and makes this id the next
+            // due dispatch.
+            $this->queue[$this->head - 1] = $itemId;
+            $this->head--;
+        } else {
+            // Rebuild race (configure() replaced the queue mid-leg): the
+            // fresh instance has head 0 over a carried backlog, so no free
+            // slot exists below the head. Reindex the FIFO and unshift —
+            // the O(n) copy belongs to this rare leg-rebuild overlap only,
+            // and the head-reinsert law still holds.
+            array_unshift($this->queue, $itemId);
+        }
+        $this->pending[$itemId]        = true;
+        $this->requeueAttempts[$itemId] = $attempts;
+
+        return true;
+    }
+
+    /**
+     * Park-refusal attempts recorded for a pending id (0 when none) —
+     * test/observability seam for the bounded-requeue law
+     * (phlix-musicbrainz-014).
+     */
+    public function attemptsFor(string $itemId): int
+    {
+        return $this->requeueAttempts[$itemId] ?? 0;
     }
 
     /**
@@ -291,11 +409,29 @@ final class EnrichmentQueue
      * The per-event queue-full probe never copies the backlog — it reads
      * {@see self::contains()} instead (phlix-musicbrainz-044).
      *
+     * The list is read in KEY order, not insertion order: a park-refusal
+     * head-reinsert (phlix-musicbrainz-014) legally writes a pending entry
+     * into the free slot immediately below the head, which PHP's hash then
+     * carries AFTER the older survivors in insertion order. Dispatch reads
+     * {@see self::$queue} by key and is unaffected; a plain array_values()
+     * snapshot would silently strand the requeued head item at the TAIL of
+     * the carry-over backlog a settings rebuild re-enqueues. Keys stay
+     * contiguous from the head under every operation (append at the tail,
+     * unset-and-advance at the head, requeue at head-1, array_unshift only
+     * on the head==0 rebuild race), so the walk needs no gap checks.
+     *
      * @return list<string>
      */
     public function pendingIds(): array
     {
-        return array_values($this->queue);
+        $ids = [];
+        $keys = array_keys($this->queue);
+        sort($keys, SORT_NUMERIC);
+        foreach ($keys as $key) {
+            $ids[] = $this->queue[$key];
+        }
+
+        return $ids;
     }
 
     /**

@@ -22,7 +22,7 @@
             "required": false,
             "tier": "advanced",
             "label": "User-Agent",
-            "description": "Identifies Phlix to MusicBrainz (their policy REQUIRES a descriptive User-Agent with contact info). ENFORCED: enrichment only runs when the value contains a URL (the '://' substring) — an email-only UA fails the gate; the plugin declines to enqueue or enrich and logs one warning. Include a project/contact URL. Optional — the default is fine; customize if you run a fork.",
+            "description": "Identifies Phlix to MusicBrainz (their policy REQUIRES a descriptive User-Agent with contact info). ENFORCED: enrichment only runs when the value carries a reachable contact URL — https:// plus a minimum two-label host; cleartext URLs like 'http://x' and other junk fail the gate, and so does an email-only UA; the plugin declines to enqueue or enrich and logs one warning. Include a project/contact URL. Optional — the default is fine; customize if you run a fork.",
             "link": "https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting",
             "link_text": "MusicBrainz API etiquette"
         },

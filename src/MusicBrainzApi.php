@@ -1350,6 +1350,11 @@ final class MusicBrainzApi
             }
 
             return $images;
+        } catch (MusicBrainzParkRefusal $refusal) {
+            // phlix-musicbrainz-014: same retryable-decline law as the JSON
+            // funnel — a refused park must reach the drain for requeue, not
+            // fossilize as the indistinguishable null collapse.
+            throw $refusal;
         } catch (\Throwable $e) {
             $this->logger->warning('MusicBrainz: failed to fetch cover art', [
                 'release_mbid' => $releaseMbid,
@@ -1920,6 +1925,13 @@ final class MusicBrainzApi
             }
 
             return self::decodeObject($data);
+        } catch (MusicBrainzParkRefusal $refusal) {
+            // phlix-musicbrainz-014: the retryable decline is the ONE
+            // rate-limit outcome the collapse law must not swallow — the
+            // window "stays open, caller should retry later", and the drain
+            // honours that with a bounded head-requeue instead of consuming
+            // the item into an indistinguishable empty result.
+            throw $refusal;
         } catch (\Throwable $e) {
             $this->logger->warning('MusicBrainz: API request failed', [
                 'path' => $path,
@@ -1969,8 +1981,11 @@ final class MusicBrainzApi
      * completion before issuing the next request), so any longer wait under
      * the production sleeper is an open backoff/Retry-After window — exactly
      * the multi-second worker freeze this finding names. Those exchanges are
-     * REFUSED (fail fast into the collapse law's empty result) instead of
-     * raw-uslept, and a thrown refusal consumes no slot on either path. A
+     * REFUSED (fail fast with the typed {@see MusicBrainzParkRefusal}, which
+     * the JSON funnel rethrows rather than collapsing — phlix-musicbrainz-014
+     * makes the refusal a RETRYABLE decline the drain honours with a bounded
+     * head-requeue) instead of raw-uslept, and a thrown refusal consumes no
+     * slot on either path. A
      * refusal the caller CAN honour — a coroutine yield, or a seam-driven
      * park — ends in a dial, so it bills its slot up front: on the shared
      * path inside the same transaction (the ledger's $billRefusal arm), and
@@ -2011,7 +2026,11 @@ final class MusicBrainzApi
 
             if ($outcome['status'] === 'refused') {
                 if (!$honoursRefusal) {
-                    throw new \RuntimeException(sprintf(
+                    // phlix-musicbrainz-014: a refusal is a RETRYABLE
+                    // decline, not a failed exchange — it carries the typed
+                    // shape so the drain can honour "retry later" with a
+                    // bounded head-requeue instead of consuming the item.
+                    throw new MusicBrainzParkRefusal(sprintf(
                         'MusicBrainz: backoff park of %dms refused outside coroutine context;'
                         . ' window stays open, caller should retry later',
                         $outcome['waitMs']
@@ -2059,7 +2078,10 @@ final class MusicBrainzApi
             && $this->usesBlockingDefaultSleeper
             && !self::inCoroutineContext()
         ) {
-            throw new \RuntimeException(sprintf(
+            // phlix-musicbrainz-014: typed retryable-decline shape (see the
+            // shared-ledger arm above) — the window stays open and the item
+            // must be retried, not collapsed away.
+            throw new MusicBrainzParkRefusal(sprintf(
                 'MusicBrainz: backoff park of %dms refused outside coroutine context;'
                 . ' window stays open, caller should retry later',
                 $waitMs

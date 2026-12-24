@@ -145,8 +145,9 @@ final class MusicBrainzSettings
      * request-splitting vector, nor an unbounded string into an oversized
      * header. Unusable shapes — non-string, empty, header-unsafe, or over
      * MAX_USER_AGENT_LENGTH codepoints — are refused WHOLE to the canonical
-     * default; usable values pass verbatim. The `://` operator gate stays in
-     * isConfigured() exactly as the README states it.
+     * default; usable values pass verbatim. The reachability gate (https://
+     * plus a minimal host) stays in isConfigured() exactly as the README
+     * states it.
      */
     public static function parseUserAgent(mixed $raw): string
     {
@@ -260,16 +261,22 @@ final class MusicBrainzSettings
      * Whether the plugin is properly configured and enabled.
      *
      * The User-Agent gate is ENFORCED law, not advisory: enrichment is
-     * refused unless the UA carries a URL (the `://` substring) so
-     * MusicBrainz can always reach the operator. An email-only UA — the
-     * shape MusicBrainz's own older etiquette examples suggest — FAILS this
-     * gate. The decline is NOT silent (phlix-musicbrainz-010/-052): both
-     * decline paths — enqueue in {@see MusicBrainzPlugin::onMediaItemAdded()}
-     * and enrich in {@see MusicBrainzPlugin::enrichItem()} (which also warns
-     * once on the unwired-repository leg) — each log exactly one warning per
-     * latch period, re-armed by configure(). That is the law README
-     * "Settings" and the plugin.json manifest state as "declines to enqueue
-     * or enrich and logs one warning".
+     * refused unless the UA carries a reachable contact URL, so MusicBrainz
+     * can always reach the operator. [S-mb-011 / phlix-musicbrainz-037] the
+     * gate is no longer the bare '://' substring — that let 'http://x' and
+     * other unreachable junk through while the estate UA law's whole purpose
+     * is a contact the operator answers. The gate now requires an https://
+     * URL with a minimal host grammar (dot-separated labels; see
+     * {@see self::hasContactUrl()}), so cleartext, schemeless and
+     * single-label junk all fail. An email-only UA — the shape MusicBrainz's
+     * own older etiquette examples suggest — FAILS this gate. The decline is
+     * NOT silent (phlix-musicbrainz-010/-052): both decline paths — enqueue
+     * in {@see MusicBrainzPlugin::onMediaItemAdded()} and enrich in
+     * {@see MusicBrainzPlugin::enrichItem()} (which also warns once on the
+     * unwired-repository leg) — each log exactly one warning per latch
+     * period, re-armed by configure(). That is the law README "Settings" and
+     * the plugin.json manifest state as "declines to enqueue or enrich and
+     * logs one warning".
      *
      * @return bool
      */
@@ -277,7 +284,22 @@ final class MusicBrainzSettings
     {
         return $this->enabled
             && $this->userAgent !== ''
-            && str_contains($this->userAgent, '://');
+            && self::hasContactUrl($this->userAgent);
+    }
+
+    /**
+     * Minimal contact-URL grammar for the gate (phlix-musicbrainz-037): an
+     * https:// URL whose host is at least two dot-separated labels of
+     * alphanumerics/hyphens. Deliberately minimal — this is a reachability
+     * floor, not a full RFC parser: parseUserAgent() already owns the
+     * header-safety and length law, and the gate must refuse the junk the
+     * old bare '://' substring accepted ('http://x', 'https://', '://',
+     * bare text) while accepting every real project/contact URL (a path,
+     * port or query after the host is fine).
+     */
+    private static function hasContactUrl(string $userAgent): bool
+    {
+        return preg_match('#https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+#', $userAgent) === 1;
     }
 
     /**
