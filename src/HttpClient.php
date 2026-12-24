@@ -847,7 +847,11 @@ final class HttpClient implements HttpClientInterface
      * nothing outside /download/mbid-* is dialable on archive.org, so a
      * confused or poisoned hop can never turn the transport into a
      * general-purpose archive.org fetcher, and lookalike suffixes stay
-     * outside the trust. A caller that DOES know can tighten it: pass
+     * outside the trust. The promise is over the path the socket will
+     * name, so dot segments are vetoed on this leg outright (see
+     * {@see self::pathIsLiteral()}): a foldable path would match the
+     * shape text while dialing something outside it. A caller that DOES
+     * know can tighten it: pass
      * {@see self::OPTION_ARCHIVE_ORG_MBID} and the shape law becomes an
      * identity law — the item directory must name that release — which is
      * what the API layer's cover-art gate (MusicBrainzApi::isSafeCoverArtUrl)
@@ -1012,6 +1016,17 @@ final class HttpClient implements HttpClientInterface
         if (self::hostMatchesTrustedDomain($host, self::ARCHIVE_ORG_HOST)) {
             $path = strtolower((string)($parts['path'] ?? ''));
 
+            // [S-mb-021 / phlix-musicbrainz-032] The dot-segment veto binds
+            // BOTH arms below: a path carrying a dot segment is one string
+            // to the fence and a DIFFERENT one on the wire once libcurl
+            // folds the segment out (see {@see self::pathIsLiteral()}), so
+            // no prefix test can hold for it — neither the coarse promise
+            // ("nothing outside /download/mbid-* is dialable on archive.org")
+            // nor the identity promise below survives the fold.
+            if (!self::pathIsLiteral($path)) {
+                return false;
+            }
+
             // [S-mb-021 / phlix-musicbrainz-032] A supplied binding turns the
             // coarse shape law into an identity law: the hop may name any
             // item of THIS release, and no other release's. Without a
@@ -1032,7 +1047,8 @@ final class HttpClient implements HttpClientInterface
      * The archive.org item-directory law, declared ONCE for both fences
      * (phlix-musicbrainz-032): a lowercased parse_url path is an item of
      * $releaseMbid only when it begins with
-     * `/download/mbid-<releaseMbid>/`. A malformed MBID matches nothing —
+     * `/download/mbid-<releaseMbid>/` AND carries no dot segment (see
+     * {@see self::pathIsLiteral()}). A malformed MBID matches nothing —
      * no prefix is ever built out of a junk identifier.
      * `MusicBrainzApi::isArchiveOrgItemOf()` composes this same predicate,
      * so the transport fence and the cover-art gate cannot drift apart on
@@ -1047,9 +1063,49 @@ final class HttpClient implements HttpClientInterface
             return false;
         }
 
+        if (!self::pathIsLiteral($lowercasePath)) {
+            return false;
+        }
+
         $itemPrefix = self::ARCHIVE_ORG_DOWNLOAD_PREFIX . strtolower($releaseMbid) . '/';
 
         return str_starts_with($lowercasePath, $itemPrefix);
+    }
+
+    /**
+     * The dot-segment veto on the archive.org legs [S-mb-021 / r1-major]:
+     * a lowercased path is legal for any prefix test only when no segment
+     * of it is `.` or `..`, spelled raw or percent-folded (`%2e`, `%2f`).
+     * libcurl removes dot segments from the URL path before the request
+     * line goes out (no CURLOPT_PATH_AS_IS is installed anywhere in src/),
+     * and a receiving server may decode `%2e`/`%2f` and fold again — so a
+     * path that still carries a dot segment after parse_url names the
+     * fence one resource while the socket dials ANOTHER:
+     * `/download/mbid-<bound>/../mbid-<foreign>/x` matched the bound item
+     * prefix as raw text and was received by the server as
+     * `/download/mbid-<foreign>/x`. No prefix comparison can hold over a
+     * foldable string, so the foldable shapes are refused at the fence
+     * itself — that makes the fenced string and the dialed resource
+     * identical, the same guarantee CURLOPT_PATH_AS_IS would give, taken
+     * once at the predicate both walks fold onto instead of at the socket
+     * of one leg.
+     *
+     * @param string $lowercasePath lowercased path component of the target
+     */
+    public static function pathIsLiteral(string $lowercasePath): bool
+    {
+        // Fold the two percent-encodings a receiving server decodes back
+        // into the characters that make a segment foldable. Callers pass
+        // the path already lowercased, which covers %2E/%2F spellings.
+        $decoded = str_replace(['%2e', '%2f'], ['.', '/'], $lowercasePath);
+
+        foreach (explode('/', $decoded) as $segment) {
+            if ($segment === '.' || $segment === '..') {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

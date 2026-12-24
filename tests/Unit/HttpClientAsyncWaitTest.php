@@ -460,6 +460,71 @@ final class HttpClientAsyncWaitTest extends TestCase
         $this->assertCount(2, $dialed, 'A malformed binding degrades to the coarse law, never to a refusal.');
     }
 
+    public function testBoundWalkRefusesDotSegmentHopToAForeignItem(): void
+    {
+        // [S-mb-021 / r1-major] The escape class the identity law exists to
+        // close: the Location BEGINS inside the bound item but carries a dot
+        // segment, so the raw prefix test passed while libcurl removed the
+        // segment and the server received the FOREIGN item's path. The hop
+        // must die at the fence, not on the wire.
+        $escape = 'https://archive.org/download/mbid-' . self::BOUND_MBID
+            . '/../mbid-' . self::FOREIGN_MBID . '/image.bin';
+        [$result, $dialed] = $this->walkWithBinding(
+            [HttpClient::OPTION_ARCHIVE_ORG_MBID => self::BOUND_MBID],
+            [
+                'https://coverartarchive.org/release/' . self::BOUND_MBID
+                    => $this->makeResponse(302, '', ['location' => $escape]),
+                $escape => $this->makeResponse(200, 'FOREIGN-BYTES'),
+            ]
+        );
+
+        $this->assertSame(302, $result->status, 'A foldable hop is refused before it is dialed.');
+        $this->assertNotSame('FOREIGN-BYTES', $result->body);
+        $this->assertSame(
+            ['https://coverartarchive.org/release/' . self::BOUND_MBID],
+            $dialed,
+            'Exactly one dial: the dot-segment escape never reaches the socket.'
+        );
+    }
+
+    public function testBoundWalkRefusesDotSegmentEscapeOutOfTheItemTree(): void
+    {
+        // Two folds reach a namespace the coarse law itself forbids
+        // (/services/…), so this row escapes BOTH promises at once.
+        $escape = 'https://archive.org/download/mbid-' . self::BOUND_MBID . '/../../services/x.jpg';
+        [$result, $dialed] = $this->walkWithBinding(
+            [HttpClient::OPTION_ARCHIVE_ORG_MBID => self::BOUND_MBID],
+            [
+                'https://coverartarchive.org/release/' . self::BOUND_MBID
+                    => $this->makeResponse(302, '', ['location' => $escape]),
+                $escape => $this->makeResponse(200, 'ESCAPED-BYTES'),
+            ]
+        );
+
+        $this->assertSame(302, $result->status);
+        $this->assertCount(1, $dialed, 'The fence refuses the foldable path outright.');
+    }
+
+    public function testUnboundWalkRefusesDotSegmentEscapeUnderTheCoarseLaw(): void
+    {
+        // The veto is on the leg, not on the binding arm: with no release
+        // named, a dot-segment path still folds out of /download/mbid-* and
+        // so still refuses, while an ordinary mbid item still rides the
+        // coarse law (pinned by testUnboundWalkKeepsTheCoarseShapeLaw).
+        $escape = 'https://archive.org/download/mbid-' . self::BOUND_MBID . '/../../services/x.jpg';
+        [$result, $dialed] = $this->walkWithBinding(
+            [],
+            [
+                'https://coverartarchive.org/release/' . self::BOUND_MBID
+                    => $this->makeResponse(302, '', ['location' => $escape]),
+                $escape => $this->makeResponse(200, 'ESCAPED-BYTES'),
+            ]
+        );
+
+        $this->assertSame(302, $result->status);
+        $this->assertCount(1, $dialed, 'The coarse law is a path promise too, not only a prefix one.');
+    }
+
     public function testAsyncLegConvertsResponseStatusAndSurfacesHeaders(): void
     {
         $client = $this->scriptClient('respond', $this->makeResponse(304, '', ['etag' => '"v1"']));

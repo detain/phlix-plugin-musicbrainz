@@ -529,6 +529,14 @@ final class HttpClientTest extends TestCase
             'foreign host, mbid-shaped path' => 'https://evil.com/download/mbid-x/y.jpg',
             'scheme downgrade' => 'http://archive.org/download/mbid-x/y.jpg',
             'userinfo smuggle' => 'https://ops@archive.org/download/mbid-x/y.jpg',
+            // [S-mb-021 / r1-major] The coarse promise is about the path the
+            // socket NAMES, and libcurl removes dot segments before the
+            // request line goes out: this shape matched the /download/mbid-*
+            // prefix as raw text while the server received /services/x.jpg.
+            'dot-segment escape (coarse law)'
+                => 'https://archive.org/download/mbid-x/../../services/x.jpg',
+            'percent-folded dot-segment escape (coarse law)'
+                => 'https://archive.org/download/mbid-x/%2e%2e/%2e%2e/services/x.jpg',
         ];
 
         foreach ([false, true] as $isHop) {
@@ -591,6 +599,19 @@ final class HttpClientTest extends TestCase
                 => 'https://archive.org/details/some-book/image.bin',
             'a prefix-superset lookalike item'
                 => 'https://archive.org/download/mbid-' . $bound . 'deadbeef/image.bin',
+            // [S-mb-021 / r1-major] The identity law's escape class: a path
+            // that BEGINS inside the bound item but carries a dot segment
+            // names the bound directory to the fence and a foreign item to
+            // the wire once libcurl folds the segment out. The verdict
+            // proved both of these returned true under a binding at r1.
+            'dot-segment hop to a foreign item'
+                => 'https://archive.org/download/mbid-' . $bound . '/../mbid-' . $foreign . '/x.jpg',
+            'dot-segment escape to another namespace'
+                => 'https://archive.org/download/mbid-' . $bound . '/../../services/x.jpg',
+            'percent-encoded dot-segment hop to a foreign item'
+                => 'https://archive.org/download/mbid-' . $bound . '/%2e%2e/mbid-' . $foreign . '/x.jpg',
+            'single-dot segment under the bound item'
+                => 'https://archive.org/download/mbid-' . $bound . '/./x.jpg',
         ];
 
         foreach ([false, true] as $isHop) {
@@ -658,6 +679,30 @@ final class HttpClientTest extends TestCase
         $this->assertFalse(
             HttpClient::pathIsArchiveOrgItemOf('/download/mbid-' . $mbid . '/x', 'junk'),
             'A malformed MBID matches nothing — no prefix is built out of junk.'
+        );
+
+        // [S-mb-021 / r1-major] The foldable-string veto is part of the
+        // shared predicate itself, so the transport fence AND the cover-art
+        // gate refuse a dot-segment path through the one declaration.
+        $this->assertFalse(
+            HttpClient::pathIsArchiveOrgItemOf('/download/mbid-' . $mbid . '/../mbid-deadbeef/x', $mbid),
+            'A dot-segment path escapes the bound item on the wire; refuse.'
+        );
+        $this->assertFalse(
+            HttpClient::pathIsArchiveOrgItemOf('/download/mbid-' . $mbid . '/%2e%2e/mbid-deadbeef/x', $mbid),
+            'A percent-encoded dot segment folds to the same escape; refuse.'
+        );
+        $this->assertTrue(
+            HttpClient::pathIsLiteral('/download/mbid-' . $mbid . '/x..y.jpg'),
+            'A dot inside a segment is not a dot SEGMENT — ordinary file names still pass.'
+        );
+        $this->assertTrue(
+            HttpClient::pathIsLiteral('/download/mbid-x.../y'),
+            'The refusal is per-segment: "..." is a literal segment, not a fold.'
+        );
+        $this->assertFalse(
+            HttpClient::pathIsLiteral('/download/mbid-x/./y'),
+            'A lone "." segment is a dot segment too: the wire string would differ.'
         );
     }
 

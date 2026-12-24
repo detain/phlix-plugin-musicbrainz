@@ -298,5 +298,26 @@ final class MusicBrainzApiImageTrustTest extends TestCase
             ),
             'The archive.org leg is authority-pinned as well: no alternate-port dials.'
         );
+
+        // [S-mb-021 / r1-major] The dot-segment veto lives in the shared
+        // predicate, so THIS fence refuses the foldable shape for the same
+        // reason the transport does: libcurl removes the segment and the
+        // wire names another release's bytes.
+        $this->assertFalse(
+            $gate->invoke(
+                null,
+                'https://archive.org/download/mbid-' . self::REQUESTED_MBID . '/../mbid-deadbeef/image.bin',
+                self::REQUESTED_MBID
+            ),
+            'A dot-segment path escapes the bound item on the wire; the cover-art gate refuses it.'
+        );
+        $this->assertFalse(
+            $gate->invoke(
+                null,
+                'https://archive.org/download/mbid-' . self::REQUESTED_MBID . '/%2e%2e/mbid-deadbeef/image.bin',
+                self::REQUESTED_MBID
+            ),
+            'A percent-encoded dot segment folds to the same escape.'
+        );
     }
 }

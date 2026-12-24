@@ -1719,7 +1719,11 @@ final class MusicBrainzApi
      * `/download/mbid-<requested-release-mbid>/`, so a poisoned or
      * confused listing can only ever deliver bytes from the item of the
      * release actually asked for — foreign paths, other releases' items,
-     * and lookalikes such as `archive.org.evil.example` all fail. Matching
+     * and lookalikes such as `archive.org.evil.example` all fail, and so do
+     * dot-segment paths (`/download/mbid-<bound>/../mbid-<foreign>/x`),
+     * which the shared predicate vetoes because libcurl folds those
+     * segments out and the wire would name the foreign item (r1-major,
+     * phlix-musicbrainz-032). Matching
      * is case-insensitive: MBIDs are hexadecimal and archive.org item
      * slugs are conventionally case-folded.
      */
