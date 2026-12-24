@@ -60,7 +60,10 @@ use Psr\Log\NullLogger;
  * {@see self::onEnable()} does NO network/DB I/O — it only resolves the
  * logger and item repository from the container, so every worker can run it
  * safely at boot. The actual HTTP ("connect") happens lazily in the
- * drain, and only through the non-blocking {@see HttpClient}.
+ * drain, through the venue-gated {@see HttpClient} — whose blocking cURL
+ * arm, not its async arm, is the transport on every production leg
+ * (registered posture: phlix-server docs/dev/BLOCKING_IO_EXCEPTIONS.md,
+ * Exception 21).
  *
  * @package Phlix\Plugin\MusicBrainz
  * @since 0.1.0
@@ -224,9 +227,10 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      *
      * Cheap "wire" step ONLY: resolve services from the container. No network,
      * DB, or migration work happens here, so every worker can run it safely at
-     * boot (the registered boot-I/O exception: phlix-server
-     * docs/dev/BLOCKING_IO_EXCEPTIONS.md — the same authority {@see HttpClient}'s
-     * header cites).
+     * boot. The blocking-I/O posture of the legs that DO run later (the
+     * drain's bounded blocking cURL on production venues) is the registered
+     * exception: phlix-server docs/dev/BLOCKING_IO_EXCEPTIONS.md, Exception 21
+     * — the same authority {@see HttpClient}'s header cites).
      */
     public function onEnable(ContainerInterface $container): void
     {

@@ -182,10 +182,18 @@ Requirements:
   plugin activation via `onWorkerStart`). Both landed on master as of
   2026-07-21 and no v1.2.x tag (`v1.2.0`–`v1.2.3`) carries them, so on
   tagged releases items are not enriched automatically as they are scanned.
-- `ext-curl` and `ext-mbstring`, both declared in `composer.json`. curl is
-  the documented CLI/test fallback transport only; inside the resident
-  Workerman server process the plugin uses the host's `Workerman\Http\Client`
-  instead (soft dependency, `class_exists`-guarded).
+- `ext-curl` and `ext-mbstring`, both declared in `composer.json`. The
+  transport is venue-gated, not curl-vs-async by environment: inside the
+  resident Workerman server process the plugin uses the host's
+  `Workerman\Http\Client` (soft dependency, `class_exists`-guarded) only
+  where the event loop can actually wake its cooperative wait — under
+  `Workerman\Events\Swoole` the async arm is structurally dead for https
+  (the estate event-loop TLS law), so every production https leg is the
+  bounded blocking cURL arm instead, with plain CLI / PHPUnit taking it for
+  the different reason that no loop there drives the async wait. That stall
+  is a registered accepted posture: phlix-server
+  `docs/dev/BLOCKING_IO_EXCEPTIONS.md`, Exception 21 (bound:
+  `CURLOPT_TIMEOUT`, 15 s constructor default, measured firing).
 - Host-supplied classes the plugin talks to through the DI container
   (`Phlix\Media\Library\ItemRepository`, `Phlix\Media\Library\MediaItem`, the
   resident `Workerman\Http\Client` and `Workerman\Worker` shape) are

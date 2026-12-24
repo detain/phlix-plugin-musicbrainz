@@ -1,7 +1,11 @@
 <?php
 
 /**
- * Non-blocking HTTP client implementation.
+ * HTTP client with a venue-gated transport: the async leg runs only where
+ * the event loop can actually wake its cooperative wait; everywhere else —
+ * and on every production https leg — a bounded blocking cURL GET is the
+ * transport (registered posture: phlix-server
+ * docs/dev/BLOCKING_IO_EXCEPTIONS.md, Exception 21).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -26,12 +30,13 @@ namespace Phlix\Plugin\MusicBrainz;
  * `Workerman\Events\Swoole` adapter (the estate event-loop TLS law — host
  * idiom phlix-server src/Common/Http/EventLoopTls.php, in-plugin precedent
  * OMDb's own gate, registered posture phlix-server
- * docs/dev/BLOCKING_IO_EXCEPTIONS.md). Selection is therefore venue-gated by
+ * docs/dev/BLOCKING_IO_EXCEPTIONS.md, Exception 21 — this transport's own
+ * entry). Selection is therefore venue-gated by
  * {@see self::selectsAsyncTransport()}: the async leg runs only where the
  * wait can actually wake it; https under the Swoole loop reroutes to the
  * bounded blocking cURL fallback (a stall of at most the request timeout on
- * one worker — the registered accepted posture — beating a request that can
- * never complete); and venues that cannot drive the library at all (plain
+ * one worker — the accepted posture Exception 21 registers — beating a
+ * request that can never complete); and venues that cannot drive the library at all (plain
  * CLI, PHPUnit) take the blocking fallback too. The async leg still buffers
  * one whole response before its size budget fires — the self-admitted
  * residual documented on {@see self::getAsync()} [phlix-musicbrainz-030].
@@ -834,7 +839,16 @@ final class HttpClient implements HttpClientInterface
     }
 
     /**
-     * Blocking cURL GET — CLI / test fallback only (no event loop present).
+     * Blocking cURL GET — the transport on every production leg.
+     *
+     * NOT a CLI/test-only arm [phlix-musicbrainz-001/-005]: under the
+     * production venue (https + `Workerman\Events\Swoole`) the async arm is
+     * structurally dead (EventLoopTls TLS law, Exception 2's reason), so
+     * this leg carries 100% of enrichment traffic; plain CLI / PHPUnit
+     * venues take it too, for the different reason that no loop there can
+     * drive the async wait. Its stall is the registered accepted posture:
+     * phlix-server docs/dev/BLOCKING_IO_EXCEPTIONS.md Exception 21 (bound:
+     * `CURLOPT_TIMEOUT`, the constructor default 15 s, measured firing).
      *
      * Carries the HTTP status and the rate-limiting/conditional-headers
      * upstream; bodies are returned only for 2xx-3xx exchanges.

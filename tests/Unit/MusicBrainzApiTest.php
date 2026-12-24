@@ -1427,6 +1427,93 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertSame(1000, $waits[0], 'The seam observes the full window park, exactly.');
         $this->assertSame(2, $client->dialed, 'Seam-owned parks are honored, never refused.');
     }
+
+    /**
+     * [phlix-musicbrainz-005 observability half of S-mb-001] The backoff
+     * LEVEL and WINDOW are readable on the process-state snapshot across the
+     * whole escalation lifecycle — open, climb, cap, reset — so an operator
+     * can tell "enrichment parked in a 429 backoff" from "enrichment stalled
+     * on a frozen worker" (the posture phlix-server
+     * docs/dev/BLOCKING_IO_EXCEPTIONS.md Exception 21 registers). Every
+     * number is the production path's own: level = consecutive 429s capped at
+     * MAX_BACKOFF_LEVEL, window = min(MAX_BACKOFF_MS, max(delay × 2^level,
+     * Retry-After)) stamped on the seam clock, cleared only by a 200 WITH a
+     * body. The 60 s cap row is the one Exception 21's cost arithmetic cites.
+     */
+    public function testBackoffLevelAndWindowAreVisibleOnTheProcessStateSnapshot(): void
+    {
+        $waits = [];
+        $script = [
+            new HttpResponse(429, null, ['retry-after' => '2']),
+            new HttpResponse(429, null, ['retry-after' => '2']),
+            HttpResponse::fromBody((string) json_encode(['artists' => []])),
+            new HttpResponse(429, null, ['retry-after' => '120']),
+        ];
+        $client = new class ($script) implements HttpClientInterface {
+            public int $dialed = 0;
+
+            /** @param array<int, HttpResponse> $script */
+            public function __construct(private array $script)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                return $this->script[$this->dialed++];
+            }
+        };
+        $sleeper = static function (int $ms) use (&$waits): void {
+            $waits[] = $ms;
+        };
+        $clock = new class {
+            public int $t = 100000;
+        };
+        // Delay 1100 (the shipped default) so the escalated arm, not just
+        // Retry-After, decides the window on the climb legs. Seam sleeper:
+        // parks are recorded, never slept.
+        $api = new MusicBrainzApi(
+            $client,
+            'Test/1.0 (test@example.com)',
+            1100,
+            null,
+            $sleeper,
+            static fn (): int => $clock->t
+        );
+
+        $api->searchArtists('x');
+        $state = MusicBrainzApi::processStateForTesting();
+        $this->assertSame(1, $state['backoffLevel'], 'One 429 escalates one level.');
+        $this->assertSame(
+            102200,
+            $state['backoffUntilHrMs'],
+            'Window = max(1100×2^1, 2000) stamped on the seam clock.'
+        );
+
+        $api->searchArtists('x');
+        $state = MusicBrainzApi::processStateForTesting();
+        $this->assertSame(2, $state['backoffLevel'], 'A second 429 climbs the level.');
+        $this->assertSame(
+            104400,
+            $state['backoffUntilHrMs'],
+            'The climb pays 1100×2^2, above the Retry-After hint.'
+        );
+
+        $api->searchArtists('x');
+        $state = MusicBrainzApi::processStateForTesting();
+        $this->assertSame(0, $state['backoffLevel'], 'A 200 WITH a body resets the climb.');
+        $this->assertNull($state['backoffUntilHrMs'], 'The window closes with the reset.');
+
+        $api->searchArtists('x');
+        $state = MusicBrainzApi::processStateForTesting();
+        $this->assertSame(1, $state['backoffLevel'], 'The post-reset 429 restarts at level 1.');
+        $this->assertSame(
+            160000,
+            $state['backoffUntilHrMs'],
+            'A 120 s Retry-After hint is parked at the 60 s cap, not the hint.'
+        );
+
+        $this->assertSame([2200, 4400, 5500], $waits, 'Every park rides the seam exactly.');
+    }
 }
 
 /**
