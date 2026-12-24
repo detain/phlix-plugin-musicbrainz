@@ -296,12 +296,22 @@ final class MusicBrainzPluginDisableTest extends TestCase
     }
 
     /**
-     * phlix-musicbrainz-047: onDisable() KEEPS the queue contents (by design
-     * — the backlog is user work) but disarms the timer; onEnable() never
-     * re-armed, so a disable→enable cycle (maintenance window, admin toggle)
-     * left the carried backlog stalled until some unrelated fresh
-     * MediaItemAdded happened to arrive. Enable must re-arm the work it
-     * finds pending.
+     * phlix-musicbrainz-047, scoped intra-instance by phlix-musicbrainz-017:
+     * onDisable() KEEPS the queue contents (by design — within one live
+     * instance the backlog is user work) but disarms the timer; onEnable()
+     * never re-armed, so a disable→enable cycle ON THIS SAME OBJECT left the
+     * carried backlog stalled until some unrelated fresh MediaItemAdded
+     * happened to arrive. Enable must re-arm the work it finds pending.
+     *
+     * The host-reality limit this cycle lives under: the host NEVER reuses an
+     * entry instance across enable. phlix-server src/Plugins/PluginLoader.php
+     * :485 — `enable()` calls `instantiateEntry()` on every enable, and
+     * disable/unwire forgets the old instance — so a real admin toggle builds
+     * a FRESH plugin whose queue is empty: the operator-visible law is that
+     * the backlog drops (README + plugin.json state exactly that, pinned by
+     * {@see testHostReplaceOnEnableLawBacklogDoesNotCrossInstances()} below).
+     * The re-arm here therefore guards only the intra-instance cycle (tests,
+     * and any host path that wires the same object twice), not a restart.
      */
     public function testEnableReArmsCarriedBacklogWithoutWaitingForNewEvent(): void
     {
@@ -345,5 +355,43 @@ final class MusicBrainzPluginDisableTest extends TestCase
         );
         self::assertTrue($this->drainTimerArmed($plugin));
         self::assertSame(7, $this->drainTimerIdOf($plugin));
+    }
+
+    /**
+     * phlix-musicbrainz-017: the user-visible queue law is DROP, because the
+     * host replaces the entry instance on every enable — phlix-server
+     * src/Plugins/PluginLoader.php:485: `enable()` calls `instantiateEntry()`
+     * and builds a fresh object, while disable/unwire forgets the old one.
+     * This repo cannot execute the host loader, so the pin is the half that
+     * is the plugin's own: the queue is per-instance state with no static or
+     * persisted carrier, so the fresh instance a re-enable builds starts
+     * EMPTY and the previous backlog cannot cross instances. The README and
+     * plugin.json drop wording is true only because of this; if a future
+     * change ever let work leak across instances (static, file, shared
+     * memo), this test reddens and the docs must move with it.
+     */
+    public function testHostReplaceOnEnableLawBacklogDoesNotCrossInstances(): void
+    {
+        $old = $this->configuredPlugin();
+        $this->enqueueTrack($old, 'item-1');
+        self::assertSame(1, $old->queueSize(), 'Sanity: the old instance holds the backlog.');
+        $old->onDisable();
+
+        // What PluginLoader::enable() does on re-enable: build a NEW instance
+        // and deliver persisted settings to it — never reuse $old.
+        $fresh = new MusicBrainzPlugin();
+        $fresh->configure([
+            'enabled' => true,
+            'user_agent' => 'PhlixTest/1.0 https://example.invalid',
+        ]);
+
+        self::assertSame(
+            0,
+            $fresh->queueSize(),
+            'A re-enable builds a fresh instance whose queue is empty: the '
+            . 'backlog is dropped, exactly as the README and plugin.json '
+            . 'state. The intra-instance carry-over above must never be read '
+            . 'as a survive-the-toggle guarantee.'
+        );
     }
 }

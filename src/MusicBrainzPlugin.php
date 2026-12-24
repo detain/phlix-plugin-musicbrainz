@@ -253,11 +253,18 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         $itemRepo = $container->get(ItemRepository::class);
         $this->itemRepository = $itemRepo instanceof ItemRepository ? $itemRepo : null;
 
-        // phlix-musicbrainz-047: a disable→enable cycle disarms (onDisable)
-        // but KEEPS the queue — without this re-arm the carried backlog
-        // waits for a fresh MediaItemAdded that may never arrive after a
-        // maintenance window. An empty queue stays disarmed (the idle-tick
-        // law of phlix-musicbrainz-046): the next enqueue arms via
+        // phlix-musicbrainz-047, scoped intra-instance by phlix-musicbrainz-017:
+        // a disable→enable cycle ON THIS SAME OBJECT disarms (onDisable) but
+        // KEEPS the queue — without this re-arm a carried backlog would wait
+        // for a fresh MediaItemAdded that may never arrive. That cycle never
+        // happens on the host: PluginLoader::enable() instantiates a fresh
+        // entry class on every enable (phlix-server
+        // src/Plugins/PluginLoader.php:485) and disable() forgets the old
+        // instance, so re-enable always starts from an empty queue and the
+        // backlog is dropped — the user-visible law the README and plugin.json
+        // state. Both halves are pinned by MusicBrainzPluginDisableTest.
+        // An empty queue stays disarmed (the idle-tick law of
+        // phlix-musicbrainz-046): the next enqueue arms via
         // {@see self::onMediaItemAdded()}.
         if (!$this->queue->isEmpty()) {
             $this->ensureDrainTimerStarted();
@@ -280,7 +287,11 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         // drain timer — it kept ticking drainOne() forever, and the armed
         // flag stayed set so a later re-enable could not re-arm cleanly.
         // Tear the timer down (when its id was captured and a loop is
-        // alive), reset the arming state and clear the enabled bit.
+        // alive), reset the arming state and clear the enabled bit. The
+        // queue contents survive only with THIS instance (see the 047 note
+        // in onEnable()): the host discards the instance on disable and
+        // builds a fresh one on re-enable (PluginLoader.php:485), so the
+        // backlog an operator sees is dropped, never carried.
         $this->disarmDrainTimer();
         $this->enabled = false;
         $this->itemRepository = null;

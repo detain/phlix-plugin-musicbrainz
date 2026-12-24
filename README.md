@@ -53,7 +53,7 @@ All settings are optional — MusicBrainz is an open service, so no API key is r
 | `enabled` | boolean | `false` | Master on/off for MusicBrainz enrichment. Optional; default off. No API key needed — MusicBrainz is an open service. |
 | `user_agent` | string | `PhlixMusicBrainzPlugin/0.4.0 (https://github.com/detain/phlix-plugin-musicbrainz)` | Identifies Phlix to MusicBrainz (their policy REQUIRES a descriptive User-Agent with contact info). ENFORCED: enrichment only runs when the value carries a reachable contact URL — https:// plus a minimum two-label host; cleartext URLs like 'http://x' and other junk fail the gate, and so does an email-only UA; the plugin declines to enqueue or enrich and logs one warning. Include a project/contact URL. Optional — the default is fine; customize if you run a fork. |
 | `rate_limit_delay` | integer | `1100` | Minimum delay between MusicBrainz requests. Optional; default 1100 ms (MusicBrainz asks for no more than 1 request per second). Values below 1000 are raised to the 1000 ms ToS floor; values above 60000 are capped at the 60000 ms ceiling; values that are not positive whole numbers fall back to the 1100 ms default. |
-| `auto_enrich` | boolean | `true` | Automatically enrich music items as they are scanned. Enrichment runs through a throttled in-memory queue (one item per rate-limit interval, up to 10000 waiting), so large scans fill in gradually over the following intervals. The queue is not persisted: items still waiting when the plugin is disabled or the server restarts are dropped and are not retried. Optional; default on. |
+| `auto_enrich` | boolean | `true` | Automatically enrich music items as they are scanned. Enrichment runs through a throttled in-memory queue (one item per rate-limit interval, up to 10000 waiting), so large scans fill in gradually over the following intervals. The queue is not persisted: re-enabling the plugin builds a fresh instance with an empty queue, so items still waiting when the plugin is disabled or the server restarts are dropped and are not retried. Optional; default on. |
 | `fetch_album_art` | boolean | `true` | Detects cover art via the Cover Art Archive listing and stores an album_art presence marker; no image bytes are fetched or stored. Cover retrieval is available programmatically via getFrontCover(). Optional; default on. |
 | `search_depth` | string | `normal` | How hard to search for matches: fast, normal or deep. Fast skips the release and artist fallback searches; normal also searches releases; deep additionally searches for the artist when the artist lookup returned nothing, costing extra requests. Optional; default normal. |
 
@@ -63,8 +63,11 @@ renders — the mirror is pinned by `PluginManifestReadmeMirrorTest`.
 
 Setting edits are not applied live: the running plugin re-reads them when it is
 rebuilt, so toggle or delay changes take effect after you disable and re-enable the
-plugin (or restart the server). Enrichment already in flight may finish with the old
-settings; queued-but-not-yet-drained items are dropped when the plugin is disabled.
+plugin (or restart the server). Re-enabling builds a fresh instance — the host's
+`PluginLoader::enable()` instantiates the entry class on every enable — so the
+in-memory queue starts empty: queued-but-not-yet-drained items are dropped when
+the plugin is disabled and are not retried. Enrichment already in flight may
+finish with the old settings.
 
 ## Backfill
 
@@ -88,8 +91,9 @@ catching up an existing library:
   library that predates the plugin, the items must be re-inserted (removed
   and re-scanned as new) so the event fires per item.
 
-The in-memory queue is not persisted, so an item still waiting when the
-plugin is disabled or the server restarts is dropped and not retried.
+The in-memory queue is not persisted, and re-enabling the plugin builds a fresh
+instance with an empty queue, so an item still waiting when the plugin is
+disabled or the server restarts is dropped and not retried.
 
 ## Stored Metadata
 
