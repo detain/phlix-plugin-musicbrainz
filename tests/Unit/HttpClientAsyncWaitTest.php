@@ -238,6 +238,84 @@ final class HttpClientAsyncWaitTest extends TestCase
         );
     }
 
+    /**
+     * [S-mb-020 / musicbrainz-031] Conditional request headers bind to the
+     * origin that issued the validator: at each hop transition the walk must
+     * drop If-None-Match / If-Modified-Since (either spelling — the strip is
+     * case-insensitive) so a replayed ETag never asks the next target to
+     * revalidate bytes it never handed out, and never leaks the old ETag to
+     * whoever the trust set admitted as a hop. Every other header (UA,
+     * Accept) legitimately follows the walk.
+     */
+    public function testConditionalHeadersAreStrippedAtEachHop(): void
+    {
+        $hop = $this->makeResponse(302, '', ['location' => 'https://coverartarchive.org/final']);
+        $final = $this->makeResponse(200, 'done');
+
+        $client = new class ($hop, $final) {
+            /** @var list<array{url: string, headers: array<string, string>}> */
+            public array $dials = [];
+
+            public function __construct(
+                private readonly object $first,
+                private readonly object $second
+            ) {
+            }
+
+            /**
+             * @param array<string, mixed> $options
+             */
+            public function request(string $url, array $options = []): void
+            {
+                /** @var array<string, string> $headers */
+                $headers = $options['headers'];
+                $this->dials[] = ['url' => $url, 'headers' => $headers];
+
+                $response = count($this->dials) === 1 ? $this->first : $this->second;
+                /** @var callable(object): void $success */
+                $success = $options['success'];
+                $success($response);
+            }
+        };
+
+        $http = new HttpClient(
+            1,
+            static fn (array $config): object => $client,
+            static function (int $microseconds): void {
+                unset($microseconds);
+            },
+            false,
+            static function (string $event, array $context): void {
+                unset($event, $context);
+            }
+        );
+
+        $result = $http->get('https://coverartarchive.org/release/mbid-1', [
+            'User-Agent' => 'phlix-async-test/1.0 (https://example.invalid/ua)',
+            'Accept' => 'application/json',
+            'If-None-Match' => '"v1"',
+            'if-modified-since' => 'Wed, 01 Jan 2025 00:00:00 GMT',
+        ]);
+
+        $this->assertSame(200, $result->status);
+        $this->assertCount(2, $client->dials, 'The walk must actually take the hop.');
+        $this->assertSame('https://coverartarchive.org/final', $client->dials[1]['url']);
+
+        $lowerFirst = array_change_key_case($client->dials[0]['headers'], CASE_LOWER);
+        $lowerSecond = array_change_key_case($client->dials[1]['headers'], CASE_LOWER);
+
+        $this->assertArrayHasKey('if-none-match', $lowerFirst, 'The initial dial keeps the caller conditionals.');
+        $this->assertArrayHasKey('if-modified-since', $lowerFirst);
+        $this->assertArrayNotHasKey('if-none-match', $lowerSecond, 'A hop transition dials a different resource.');
+        $this->assertArrayNotHasKey('if-modified-since', $lowerSecond);
+        $this->assertSame(
+            'phlix-async-test/1.0 (https://example.invalid/ua)',
+            $lowerSecond['user-agent'],
+            'Non-conditional headers follow the walk.'
+        );
+        $this->assertSame('application/json', $lowerSecond['accept']);
+    }
+
     public function testAsyncLegConvertsResponseStatusAndSurfacesHeaders(): void
     {
         $client = $this->scriptClient('respond', $this->makeResponse(304, '', ['etag' => '"v1"']));

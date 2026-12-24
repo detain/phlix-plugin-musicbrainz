@@ -1574,7 +1574,13 @@ final class MusicBrainzApi
         }
 
         $location = trim($response->headers['location'] ?? '');
-        $target = $location === '' ? null : self::resolveImageRedirect($current, $location);
+        // [S-mb-020 / musicbrainz-033] The transport's shared resolver:
+        // scheme handling is declared once in HttpClient::resolveLocation()
+        // and both redirect walks fold onto it, so the grammar cannot drift.
+        // An absolute-but-hostile scheme (file:, data:, …) passes the
+        // resolver and dies at the trust gate below, exactly as the JSON
+        // walk's hop dies at the transport fence.
+        $target = $location === '' ? null : HttpClient::resolveLocation($current, $location);
 
         if ($target === null || !self::isSafeCoverArtUrl($target, $releaseMbid)) {
             $this->logger->warning('MusicBrainz: refused image redirect outside the cover-art trust set', [
@@ -1586,42 +1592,6 @@ final class MusicBrainzApi
         }
 
         return $target;
-    }
-
-    /**
-     * RFC 3986 shorthand merge for a Location header: absolute URLs pass
-     * through (their scheme is the gate's problem, not the resolver's),
-     * protocol-relative targets inherit the base scheme, path-absolute
-     * targets inherit scheme + authority. Path-relative targets (no leading
-     * slash) are refused rather than guessed — CAA listings only ever carry
-     * absolute image URLs, and a bare-name hop is not worth a merging
-     * implementation.
-     */
-    private static function resolveImageRedirect(string $base, string $location): ?string
-    {
-        if (preg_match('#^[a-zA-Z][a-zA-Z0-9+.\-]*:#', $location) === 1) {
-            return $location;
-        }
-
-        $baseParts = parse_url($base);
-        if (!is_array($baseParts) || !isset($baseParts['scheme'], $baseParts['host'])) {
-            return null;
-        }
-
-        if (str_starts_with($location, '//')) {
-            return $baseParts['scheme'] . ':' . $location;
-        }
-
-        if (str_starts_with($location, '/')) {
-            $origin = $baseParts['scheme'] . '://' . $baseParts['host'];
-            if (isset($baseParts['port'])) {
-                $origin .= ':' . $baseParts['port'];
-            }
-
-            return $origin . $location;
-        }
-
-        return null;
     }
 
     /**

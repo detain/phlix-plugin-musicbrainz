@@ -183,6 +183,34 @@ final class MusicBrainzApiImageRedirectWalkTest extends TestCase
         $this->assertSame([self::LISTING, self::IMAGE], $this->urls($harness->client->dials));
     }
 
+    /**
+     * [S-mb-020 / musicbrainz-033] The walk now folds onto the transport's
+     * shared resolver (HttpClient::resolveLocation), so its refusals are the
+     * shared grammar's: a path-relative Location is refused rather than
+     * guessed, and a scheme carrying no `//` authority (mailto:) resolves
+     * to null instead of passing through — the hop is never dialed either
+     * way, and the chain dies at the 302 with its refusal log.
+     */
+    public function testPathRelativeLocationIsRefusedNotGuessed(): void
+    {
+        $harness = $this->harness([
+            self::IMAGE => $this->redirect('thumb.jpg'),
+        ]);
+
+        $this->assertNull($harness->api->getFrontCover(self::MBID));
+        $this->assertSame([self::LISTING, self::IMAGE], $this->urls($harness->client->dials));
+    }
+
+    public function testSingleColonSchemeLocationIsRefused(): void
+    {
+        $harness = $this->harness([
+            self::IMAGE => $this->redirect('mailto:leak@example.invalid'),
+        ]);
+
+        $this->assertNull($harness->api->getFrontCover(self::MBID));
+        $this->assertSame([self::LISTING, self::IMAGE], $this->urls($harness->client->dials));
+    }
+
     public function testRedirectWithoutLocationIsRefused(): void
     {
         $harness = $this->harness([

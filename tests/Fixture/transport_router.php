@@ -22,6 +22,10 @@
  *                  (fence-honoring leg: an https redirect target the transport
  *                  must NEVER dial itself — the REDIR_PROTOCOLS floor permits
  *                  https, so only the followRedirects=false fence stands)
+ *   /redirect-file -> 302 with Location: file:///etc/passwd (S-mb-020: the
+ *                  shared resolver passes an absolute non-https scheme
+ *                  through by design — scheme policy is the fence's — so the
+ *                  walk must refuse the hop and hand the 3xx back undialed)
  *   /final        -> 200 'final-body' (the redirect target)
  *   /bytes/N      -> 200 with an exactly N-byte body (byte-budget leg)
  *   /truncated    -> 200 announcing a large Content-Length but delivering a
@@ -123,6 +127,15 @@ if ($path === '/redirect') {
 
 if ($path === '/redirect-dead-https') {
     header('Location: https://127.0.0.1:1/x');
+    http_response_code(302);
+    return;
+}
+
+// [S-mb-020] The shared resolver passes any absolute scheme through by
+// design — scheme policy is the caller's fence, not the resolver's — so
+// this hop proves the JSON walk's own fence refuses a file: target.
+if ($path === '/redirect-file') {
+    header('Location: file:///etc/passwd');
     http_response_code(302);
     return;
 }

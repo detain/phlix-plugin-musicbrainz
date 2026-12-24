@@ -368,6 +368,92 @@ final class HttpClientTest extends TestCase
         $this->assertNotSame('final-body', $result->body);
     }
 
+    /**
+     * [S-mb-020 / musicbrainz-033] One Location grammar for both walks: the
+     * shared resolver is the single scheme declaration. Absolute URLs pass
+     * through (the CALLER's fence decides schemes — the walk re-gates every
+     * hop through isAllowedTarget, the cover-art walk through its trust
+     * gate); protocol-relative inherit the base scheme; path-absolute
+     * inherit scheme+authority; path-relative, scheme-without-authority
+     * (mailto:) and unparseable bases resolve to null — never dialed raw.
+     */
+    public function testSharedResolverDeclaresTheGrammarOnce(): void
+    {
+        $base = 'https://coverartarchive.org/release/mbid-1/image.bin';
+
+        $this->assertSame(
+            'https://other.example/x',
+            HttpClient::resolveLocation($base, 'https://other.example/x'),
+            'Absolute passes through — scheme policy is the fence above.'
+        );
+        $this->assertSame(
+            'file:///etc/passwd',
+            HttpClient::resolveLocation($base, 'file:///etc/passwd'),
+            'Even file: resolves as absolute: the refusal is the fence job, pinned end-to-end below.'
+        );
+        $this->assertSame(
+            'https://other.example/x',
+            HttpClient::resolveLocation($base, '//other.example/x')
+        );
+        $this->assertSame(
+            'https://coverartarchive.org/z',
+            HttpClient::resolveLocation($base, '/z')
+        );
+        $this->assertNull(HttpClient::resolveLocation($base, 'thumb.jpg'), 'Path-relative is refused, not guessed.');
+        $this->assertNull(HttpClient::resolveLocation($base, 'mailto:a@b.example'), 'A scheme with no // authority never resolves.');
+        $this->assertNull(HttpClient::resolveLocation('not a url', '/z'), 'An unparseable base resolves nothing.');
+    }
+
+    /**
+     * [S-mb-020 / musicbrainz-033] End-to-end: a file: Location is refused
+     * by the JSON walk's own fence — the 3xx comes back undialed (no passwd
+     * bytes can ride the body of the reply).
+     */
+    public function testWalkRefusesFileSchemeHop(): void
+    {
+        $client = new HttpClient(10, null, null, true);
+        $result = $client->get(self::endpoint('/redirect-file'));
+
+        $this->assertSame(302, $result->status, 'The refused hop hands the completed 3xx back.');
+        $this->assertSame('file:///etc/passwd', $result->headers['location'] ?? null);
+        $this->assertSame('', $result->body, 'A file: hop must never be dialed.');
+    }
+
+    /**
+     * [S-mb-020 / musicbrainz-039] CRLF belt mutation probe: a planted line
+     * break in a header VALUE throws instead of reaching the wire — one
+     * embedded CRLF in CURLOPT_HTTPHEADER is the request-splitting
+     * primitive.
+     */
+    public function testBuildHeadersRefusesCrlfInValue(): void
+    {
+        $build = new \ReflectionMethod(HttpClient::class, 'buildHeaders');
+        $transport = new HttpClient(5);
+
+        $this->expectException(RuntimeException::class);
+        $build->invoke($transport, ['X-Test' => "ok\r\nInjected: yes"]);
+    }
+
+    public function testBuildHeadersRefusesLoneLfInName(): void
+    {
+        $build = new \ReflectionMethod(HttpClient::class, 'buildHeaders');
+        $transport = new HttpClient(5);
+
+        $this->expectException(RuntimeException::class);
+        $build->invoke($transport, ["Bad\rName" => 'x']);
+    }
+
+    public function testBuildHeadersPassesCleanHeaders(): void
+    {
+        $build = new \ReflectionMethod(HttpClient::class, 'buildHeaders');
+        $transport = new HttpClient(5);
+
+        $this->assertSame(
+            ['User-Agent: phlix-test/1.0'],
+            $build->invoke($transport, ['User-Agent' => 'phlix-test/1.0'])
+        );
+    }
+
     public function testFenceHonoringTransportNeverDialsTheRedirectTargetItself(): void
     {
         // Single-mutant pin for the fence itself (muD: FOLLOWLOCATION forced

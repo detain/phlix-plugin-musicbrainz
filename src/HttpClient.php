@@ -270,6 +270,25 @@ final class HttpClient implements HttpClientInterface
                 return $response;
             }
 
+            // [S-mb-020 / musicbrainz-031] Conditional request headers bind
+            // to the validator the ORIGIN that issued them handed out: a hop
+            // transition dials a different resource, possibly on a different
+            // host, so If-None-Match / If-Modified-Since must never ride
+            // across — replaying them asks the new target to revalidate
+            // bytes it never issued (and leaks the old ETag to whoever the
+            // trust set admitted as a hop). Every other header (UA, Accept)
+            // legitimately follows the walk. Stripped at EVERY transition,
+            // matched case-insensitively because callers may spell either
+            // way.
+            foreach (array_keys($headers) as $name) {
+                if (
+                    strcasecmp((string) $name, 'If-None-Match') === 0
+                    || strcasecmp((string) $name, 'If-Modified-Since') === 0
+                ) {
+                    unset($headers[$name]);
+                }
+            }
+
             $url = $next;
             $hops++;
         }
@@ -325,8 +344,21 @@ final class HttpClient implements HttpClientInterface
     /**
      * Resolve a Location against the current URL: absolute, protocol-relative
      * or path-absolute. Anything else (path-relative, unparseable) is null.
+     *
+     * [S-mb-020 / musicbrainz-033] ONE Location grammar for both redirect
+     * walks: the JSON walk in get() above AND the API layer's cover-art walk
+     * (MusicBrainzApi::nextImageHop) fold through this resolver, so scheme
+     * handling is declared exactly once. The scheme arm admits any absolute
+     * URL here — including file: and other non-network schemes — because
+     * scheme policy is each caller's fence, not the resolver's: the walk
+     * above re-gates every hop through isAllowedTarget(), the cover-art walk
+     * through isSafeCoverArtUrl(), and both refuse a file: hop (pinned by
+     * testFileUrlIsRejectedByProtocolPinning and
+     * MusicBrainzApiImageRedirectWalkTest::testFileSchemeRedirectIsRefused).
+     * A relative Location can never be dialed raw: unresolvable shapes
+     * return null and the caller hands the 3xx back undialed.
      */
-    private static function resolveLocation(string $base, string $location): ?string
+    public static function resolveLocation(string $base, string $location): ?string
     {
         if (preg_match('#^[a-z][a-z0-9+.-]*://#i', $location) === 1) {
             return $location;
@@ -1154,14 +1186,36 @@ final class HttpClient implements HttpClientInterface
     /**
      * Build headers array for cURL.
      *
+     * [S-mb-020 / musicbrainz-039] CRLF belt: a header name or value
+     * carrying CR/LF is the header-injection primitive — libcurl passes
+     * CURLOPT_HTTPHEADER lines to the socket nearly verbatim, so one
+     * embedded "\r\n" forges an extra request line or splits the response.
+     * The conditional-replay path already re-gates memoized ETags
+     * (MBS-18), but that law guards ONE route into the header set; this
+     * guards the wire itself, so NO caller — API layer, plugin config, or
+     * a future one — can smuggle a line break past the transport. Refusal
+     * is loud (throw), not silent: a header that cannot be sent is a
+     * programming error at the boundary, and dropping it quietly would
+     * turn a probe into a missing-ETag bug. The message names no header
+     * content: the offending value is exactly the bytes we refuse to
+     * reproduce anywhere.
+     *
      * @param array<string, string> $headers
      *
      * @return array<int, string>
+     *
+     * @throws \RuntimeException if any name or value contains CR or LF
      */
     private function buildHeaders(array $headers): array
     {
         $result = [];
         foreach ($headers as $key => $value) {
+            if (preg_match('/[\r\n]/', (string) $key) === 1 || preg_match('/[\r\n]/', $value) === 1) {
+                throw new \RuntimeException(
+                    'MusicBrainz transport: header name or value contains a CR/LF byte; refusing to send.'
+                );
+            }
+
             $result[] = "{$key}: {$value}";
         }
 
