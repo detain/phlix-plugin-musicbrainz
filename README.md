@@ -52,14 +52,16 @@ All settings are optional — MusicBrainz is an open service, so no API key is r
 |---|---|---|---|
 | `enabled` | boolean | `false` | Master on/off for MusicBrainz enrichment. Optional; default off. No API key needed — MusicBrainz is an open service. |
 | `user_agent` | string | `PhlixMusicBrainzPlugin/0.4.0 (https://github.com/detain/phlix-plugin-musicbrainz)` | Identifies Phlix to MusicBrainz (their policy REQUIRES a descriptive User-Agent with contact info). ENFORCED: enrichment only runs when the value carries a reachable contact URL — https:// plus a minimum two-label host; cleartext URLs like 'http://x' and other junk fail the gate, and so does an email-only UA; the plugin declines to enqueue or enrich and logs one warning. Include a project/contact URL. Optional — the default is fine; customize if you run a fork. |
-| `rate_limit_delay` | integer | `1100` | Minimum delay between MusicBrainz requests. Optional; default 1100 ms (MusicBrainz asks for no more than 1 request per second). Values below 1000 are raised to the 1000 ms ToS floor; values above 60000 are capped at the 60000 ms ceiling; values that are not positive whole numbers fall back to the 1100 ms default. |
+| `rate_limit_delay` | integer | `1100` | Minimum delay between MusicBrainz requests. Optional; default 1100 ms (MusicBrainz requests no more than 1 request per second). Values below 1000 are raised to the 1000 ms ToS floor; values above 60000 are capped at the 60000 ms ceiling; values that are not positive whole numbers fall back to the 1100 ms default. |
 | `auto_enrich` | boolean | `true` | Automatically enrich music items as they are scanned. Enrichment runs through a throttled in-memory queue (one item per rate-limit interval, up to 10000 waiting), so large scans fill in gradually over the following intervals. The queue is not persisted: re-enabling the plugin builds a fresh instance with an empty queue, so items still waiting when the plugin is disabled or the server restarts are dropped and are not retried. Optional; default on. |
 | `fetch_album_art` | boolean | `true` | Detects cover art via the Cover Art Archive listing and stores an album_art presence marker; no image bytes are fetched or stored. Cover retrieval is available programmatically via getFrontCover(). Optional; default on. |
 | `search_depth` | string | `normal` | How hard to search for matches: fast, normal or deep. Fast skips the release and artist fallback searches; normal also searches releases; deep additionally searches for the artist when the artist lookup returned nothing, costing extra requests. Optional; default normal. |
 
-The `user_agent` policy mirrors the [MusicBrainz API etiquette](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) rules. The Description cells
-above are byte-identical to the `plugin.json` manifest strings the admin UI
-renders — the mirror is pinned by `PluginManifestReadmeMirrorTest`.
+The `user_agent` policy mirrors the [MusicBrainz API etiquette](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) rules. The gate is stated
+once — in the `user_agent` row above — and every other mention in this file is
+a pointer back to it. The Description cells above are byte-identical to the
+`plugin.json` manifest strings the admin UI renders — the mirror is pinned by
+`PluginManifestReadmeMirrorTest`.
 
 Setting edits are not applied live: the running plugin re-reads them when it is
 rebuilt, so toggle or delay changes take effect after you disable and re-enable the
@@ -153,23 +155,58 @@ marker.
 
 ## API Rate Limiting
 
-MusicBrainz requires **no more than 1 request per second**. This plugin enforces
-a configurable delay (default 1100 ms) between all API calls, and
-`src/EnrichmentQueue.php` releases at most one queued item per interval (floor of
-1s) so the budget holds across a whole scan. Please configure a valid
-`user_agent` with contact information so MusicBrainz can reach you if there are
-issues. The gate is enforced, not advisory: `isConfigured()` requires a reachable
-contact URL — `https://` plus a minimum two-label host. A cleartext URL
-(`http://x`), schemeless junk and an email-only UA all fail the gate; the plugin
-declines to enqueue or enrich and logs one warning. Put a project or contact URL
-in the UA; add your email alongside it if you like.
+MusicBrainz **requests no more than 1 request per second** — published
+etiquette, not a metered ceiling. This plugin treats that budget as law and
+enforces it with two distinct floors, stated in one unit style: the API-layer
+pacing delay has a floor of **1000 ms** (`rate_limit_delay` values below it are
+raised; the default is 1100 ms), and the queue's dispatch spacing has a floor
+of **1.0 s** (`src/EnrichmentQueue.php` never releases two items closer
+together than that, whatever the setting says). One queue item performs
+several API calls, which is why the pacing floor is enforced at both layers,
+not only at dispatch.
 
-Declines and refusals do not consume the queue (phlix-musicbrainz-011/-014): a
-drain tick under a declining configuration pops nothing — queued items stay
-pending and drain again once configuration recovers. When a 429/503 backoff park
-cannot be honoured (the open window is longer than a non-coroutine caller may
-wait), the API refuses the park instead of freezing the worker, and the item is
-requeued at the head of the queue with a bounded attempt count — a third refused
+Dispatch is gated twice (phlix-musicbrainz-006): by that start-spacing AND by
+an in-flight window of **2** (`EnrichmentQueue::DEFAULT_IN_FLIGHT_WINDOW`,
+pin-paired to the API layer's per-host semaphore
+`MusicBrainzApi::MAX_CONCURRENT_PER_HOST`). So legs overlap by at most two —
+a full leg spans several paced slots, and no third leg starts while two are
+unfinished — while each new leg still starts no sooner than one interval
+after the last.
+
+Configure a valid `user_agent` so MusicBrainz can reach you if there are
+issues; the gate and its enforcement are stated once, in the `user_agent` row
+of the Settings table above, and are not restated here. Add your email
+alongside the contact URL if you like.
+
+### Failure & Backoff
+
+- **The ladder.** A 429/503 raises a process-wide exponential backoff: the
+  park window is `delay × 2^level`, one level per rate-limit signal, capped
+  at level 6 (a ×64 multiplier) and at 60000 ms (60 s) —
+  `MusicBrainzApi::MAX_BACKOFF_LEVEL` / `MAX_BACKOFF_MS`. Only a genuine 200
+  with a delivered body resets the climb; every other completed status is
+  neutral, so a 304 or a 404 mid-climb neither shortens nor restarts the
+  window. With a shared rate ledger the climb is machine-wide: one worker's
+  429 widens every worker's window.
+- **Retry-After is obeyed.** When the answer carries the header, the park
+  becomes `max(delay × 2^level, Retry-After)`, still capped at 60 s.
+- **A park that cannot be honoured is refused, not slept.** A serial
+  non-coroutine caller must never raw-usleep a multi-second window, so the
+  API throws the typed `MusicBrainzParkRefusal` instead of freezing the
+  worker, and the drain honours it as a retryable decline (see below).
+- **A miss and a failed leg are indistinguishable in storage.** The lookups
+  collapse to empty/`null` on HTTP/transport/JSON failure exactly as they do
+  on a genuine no-match, so an empty section in `metadata_json` means "no
+  match" *or* "could not ask" — the merge-on-persist law keeps earlier good
+  data in that case. The silence is bounded by the log: every completed
+  error answer the server actually sent (status ≥ 400, the 404 miss excepted)
+  leaves exactly one warning line, so a permanent failure never reads as
+  quiet success.
+
+Declines do not consume the queue (phlix-musicbrainz-011/-014): a drain tick
+under a declining configuration pops nothing — queued items stay pending and
+drain again once configuration recovers. A refused park likewise requeues its
+item at the head of the queue with a bounded attempt count — a third refused
 park without a dial drops the item like any other failed leg, with its own log
 line. A transient rate-limit climb therefore retries enrichment instead of
 forfeiting it silently.
