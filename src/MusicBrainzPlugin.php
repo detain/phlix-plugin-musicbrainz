@@ -72,10 +72,20 @@ use Psr\Log\NullLogger;
  * lifecycle/configurable pair, so the host's `PluginLoader` registers this
  * plugin into its metadata SourceRegistry on enable — the
  * `$instance instanceof MetadataSourceInterface` gate — and deregisters it
- * on disable. The provider registry, the `metadata.provider_priority`
- * lists, the due-gate and the SourceRateLimiter then see `musicbrainz`
- * like any built-in source, and consulted writes land in the host's
- * `metadata_json.plugin_enriched` ledger. The triad is a READ-ONLY
+ * on disable. What that membership buys today is registry presence and the
+ * admin source list (`AdminMetadataSourceController` names `musicbrainz`
+ * among the sources). It does NOT yet buy a `metadata_json.plugin_enriched`
+ * stamp: every host path that consults plugin sources —
+ * `PluginMetadataEnricher` (the ledger's only writer),
+ * `BackgroundEnrichmentSubscriber`, and the resolvers'
+ * `PluginSourceConsultation` legs — filters on the host's
+ * `ENRICHABLE_TYPES = ['movie', 'series']` through the strict
+ * `SourceRegistry::forMediaType()` index, and this source answers music
+ * types only, so the due-gate and the SourceRateLimiter never see it
+ * either. The consulted siblings (omdb, anidb, myanimelist) all declare
+ * movie/series for exactly that reason. Widening the host gate is a
+ * phlix-server follow-up, outside this repo's seat; until it lands, the
+ * triad is registered-but-not-consulted. The triad is a READ-ONLY
  * surface: it never persists — enrichment writes stay the throttled
  * drain's job (see {@see self::persist()}).
  *
@@ -94,10 +104,12 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
 
     /**
      * Canonical source name — the identity the host keys this source on
-     * in its SourceRegistry, in the `metadata.provider_priority` lists,
-     * and in the `metadata_json.plugin_enriched` ledger stamp. Lowercase
-     * slug, stable for the source's lifetime (it is a persisted
-     * ordering key, per the shared contract).
+     * in its SourceRegistry and in the `metadata.provider_priority`
+     * lists, and the name its `metadata_json.plugin_enriched` ledger
+     * stamp WOULD carry once the host's movie/series consultation gate
+     * admits music types (see the class docblock, "First-class metadata
+     * source"). Lowercase slug, stable for the source's lifetime (it is
+     * a persisted ordering key, per the shared contract).
      */
     public const SOURCE_NAME = 'musicbrainz';
 
@@ -338,10 +350,14 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     // contract the host PluginLoader registers into its metadata SourceRegistry
     // on plugin-enable (the `$instance instanceof MetadataSourceInterface`
     // gate in wire(), deregistered in unwire() for a leak-free cycle). That
-    // registration is what puts `musicbrainz` in front of the provider
-    // registry, the `metadata.provider_priority` lists, the due-gate and the
-    // SourceRateLimiter; consulted writes then land in the host's
-    // `metadata_json.plugin_enriched` ledger. The triad is a READ-ONLY
+    // registration buys membership of the provider registry and the admin
+    // source list; it does NOT yet buy consultation — every host consult
+    // path (PluginMetadataEnricher's stamp site included) is gated to
+    // ENRICHABLE_TYPES = ['movie', 'series'] through
+    // SourceRegistry::forMediaType(), which this music-typed source fails,
+    // so the due-gate and SourceRateLimiter never see it and no
+    // `plugin_enriched` stamp can land until the host gate widens. The
+    // triad is a READ-ONLY
     // surface: it never persists — enrichment writes stay the throttled
     // drain's job (see {@see self::persist()}). Sibling pattern: omdb's
     // OmdbPlugin implements the same triad on its entry class.
@@ -350,7 +366,8 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
     /**
      * Canonical source name — the identity the host keys this source on in
      * its SourceRegistry, in the persisted `metadata.provider_priority`
-     * lists, and in the `plugin_enriched` ledger stamp.
+     * lists, and (once the host's movie/series consultation gate admits
+     * music types) in the `plugin_enriched` ledger stamp.
      *
      * @return non-empty-string Always `musicbrainz` ({@see self::SOURCE_NAME}).
      */
@@ -364,6 +381,11 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      * drain treats as music items ({@see self::MUSIC_TYPES}), every one of
      * them a member of the host's `media_items.type` vocabulary, so the
      * registry indexes the source exactly where the plugin enriches.
+     * Disclosure (S-mb-006 r1): the host's own consult paths pass only
+     * 'movie'/'series' to `SourceRegistry::forMediaType()` today, so this
+     * index is membership without consultation until phlix-server widens
+     * its `ENRICHABLE_TYPES` gate — the registered source is real, the
+     * ledger consequence is not yet.
      *
      * @return list<non-empty-string> Always `['track', 'album', 'music', 'audio']`.
      */
@@ -444,6 +466,14 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      * an unknown id degrades to `[]` — the M-MUSICBRAINZ-04
      * indistinguishable-null collapse answers "no match" and "could not
      * ask" the same way here, and never a partially null-filled map.
+     * Keys are limited to the host's canonical detail vocabulary
+     * (`FieldMappers`' fixed read + `SourceRecord::CANONICAL_FIELDS`):
+     * the artist credit rides the CONSUMED `overview` slot — the same
+     * choice the search rows make — rather than an inert `artist` key,
+     * and `barcode` is not emitted at all because the canonical surface
+     * has no consumer for it (the law this file's `status` pin already
+     * applies; the drain's own persisted shape still records barcode
+     * through `MetadataEnricher`, which is not this boundary).
      *
      * @param string               $externalId Release MBID from {@see self::search()}.
      * @param array<string, mixed> $options    Optional hints; ignored — the
@@ -478,12 +508,9 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
 
         $artist = self::artistCreditName($release['artist-credit'] ?? null);
         if ($artist !== '') {
-            $out['artist'] = $artist;
-        }
-
-        $barcode = $release['barcode'] ?? null;
-        if (is_string($barcode) && trim($barcode) !== '') {
-            $out['barcode'] = trim($barcode);
+            // `overview` is the canonical slot a host consumer binds; an
+            // `artist` key would cross the boundary inert (S-mb-006 r1).
+            $out['overview'] = $artist;
         }
 
         return $out;
@@ -577,11 +604,17 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      * Cover-art trust gate for a URL about to cross the host boundary.
      *
      * Mirrors {@see MusicBrainzApi::isSafeCoverArtUrl()} — pinned https
-     * authority inside the cover-art trust set (coverartarchive.org and
-     * subdomains, or archive.org path-bound to THIS release's own item
-     * directory) — composed from the shared public {@see HttpClient}
-     * predicates so the authority grammar keeps its single source and the
-     * two fences cannot drift apart on what may be dialed or displayed.
+     * authority inside the cover-art trust set — composed from the shared
+     * public {@see HttpClient} predicates so the authority grammar keeps
+     * its single source and the two fences cannot drift apart on what may
+     * be dialed or displayed. The two legs are NOT equally bound: the
+     * archive.org leg is path-bound to THIS release's own item directory,
+     * while ANY path on coverartarchive.org (and its subdomains) passes
+     * before a path test — so a poisoned listing can name another
+     * release's CAA URL for display. That asymmetry is the mirrored
+     * law, not an accident of this composition; a CAA path-binding is a
+     * candidate follow-up for BOTH fences together (this gate and
+     * `isSafeCoverArtUrl()`), never for one alone.
      *
      * @param non-empty-string $url        Candidate rendition URL (network data).
      * @param string           $releaseMbid The release the listing was asked for.

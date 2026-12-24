@@ -93,12 +93,29 @@ final class MusicBrainzPluginMetadataSourceTest extends TestCase
         return $plugin;
     }
 
+    /**
+     * An UNconfigured plugin (default settings: enabled=false, no
+     * contact-URL UA) whose API legs are nonetheless wired to the
+     * injected fake client. Without the wiring the plugin would hold the
+     * production HttpClient and `calls === 0` would be true by
+     * construction — a regressed config gate would dial the real network
+     * and still pass the pin (S-mb-006 r1).
+     */
+    private function unconfiguredPlugin(HttpClientInterface $client): MusicBrainzPlugin
+    {
+        $plugin = new MusicBrainzPlugin();
+        $ref = new \ReflectionObject($plugin);
+        $ref->getProperty('api')->setValue($plugin, new MusicBrainzApi($client, self::VALID_UA, 0));
+
+        return $plugin;
+    }
+
     // --- config gate: decline without HTTP -----------------------------------
 
     public function testSearchDeclinesWithoutHttpWhenUnconfigured(): void
     {
         $client = $this->countingClient();
-        $plugin = new MusicBrainzPlugin();
+        $plugin = $this->unconfiguredPlugin($client);
         // Default settings: enabled=false — the triad must not dial.
         $this->assertSame([], $plugin->search('Daft Punk'));
         $this->assertSame([], $plugin->getDetails(self::RELEASE_MBID));
@@ -192,8 +209,9 @@ final class MusicBrainzPluginMetadataSourceTest extends TestCase
         $this->assertSame(self::RELEASE_MBID, $details['external_ids']['musicbrainz']);
         $this->assertSame('Discovery', $details['title']);
         $this->assertSame(2001, $details['year']);
-        $this->assertSame('Daft Punk', $details['artist']);
-        $this->assertSame('07777-87341-2', $details['barcode']);
+        $this->assertSame('Daft Punk', $details['overview'], 'the artist credit rides the consumed canonical slot, like the search rows');
+        $this->assertArrayNotHasKey('artist', $details, 'an inert key the host mapper never reads does not cross the boundary');
+        $this->assertArrayNotHasKey('barcode', $details, 'barcode has no consumer on the canonical surface; the drain still persists it its own way');
         $this->assertArrayNotHasKey('status', $details, 'keys with no consumer on the canonical surface are not emitted');
     }
 
@@ -218,6 +236,7 @@ final class MusicBrainzPluginMetadataSourceTest extends TestCase
         $this->assertArrayNotHasKey('year', $details);
         $this->assertArrayNotHasKey('title', $details, 'a blank title leaves the key absent, never present-but-empty');
         $this->assertArrayNotHasKey('barcode', $details);
+        $this->assertArrayNotHasKey('overview', $details, 'a blank artist credit leaves the slot absent, never present-but-empty');
         $this->assertArrayNotHasKey('artist', $details);
         $this->assertSame(['musicbrainz' => self::RELEASE_MBID], $details['external_ids']);
     }
