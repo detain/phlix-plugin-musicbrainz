@@ -142,6 +142,20 @@ final class HttpClientTest extends TestCase
         return 'http://127.0.0.1:' . self::$port . $path;
     }
 
+    /**
+     * Silent transport-diagnostic sink: tests that DELIBERATELY kill a
+     * transfer assert the failure shape, and the [musicbrainz-008] cause
+     * line they fire must not paint error_log (the async suite keeps the
+     * same posture — "a silent sink so unrelated cases never touch
+     * error_log"). Tests that pin the diagnostic itself pass a recorder.
+     */
+    private static function silentSink(): callable
+    {
+        return static function (string $event, array $context): void {
+            unset($event, $context);
+        };
+    }
+
     public function testConstructorSetsTimeout(): void
     {
         $client = new HttpClient(30, null, null, true);
@@ -312,7 +326,7 @@ final class HttpClientTest extends TestCase
 
     public function testGetReturnsNullForUnresolvableHost(): void
     {
-        $client = new HttpClient(5, null, null, true);
+        $client = new HttpClient(5, null, null, true, self::silentSink());
         $result = $client->get('https://this-domain-does-not-exist-12345.com/');
 
         $this->assertNull($result->status);
@@ -321,7 +335,7 @@ final class HttpClientTest extends TestCase
 
     public function testGetReturnsNullOnConnectionRefused(): void
     {
-        $client = new HttpClient(5, null, null, true);
+        $client = new HttpClient(5, null, null, true, self::silentSink());
         $result = $client->get('http://127.0.0.1:59999/');
 
         $this->assertNull($result->status);
@@ -528,11 +542,189 @@ final class HttpClientTest extends TestCase
         $this->assertNull($result->body);
     }
 
+    /**
+     * musicbrainz-008 (RETURNTRANSFER mode, no byte budget): a transfer that
+     * dies AFTER the status line has been read used to surface as
+     * `HttpResponse(200, null)` whose `ok()` reads TRUE — a silent per-item
+     * enrichment failure with no log line. The /truncated fixture announces a
+     * 100 KB body and delivers 22 bytes before EOF, so libcurl aborts with
+     * CURLE_PARTIAL_FILE while httpCode is already 200. The post-exec
+     * curl_errno check must classify that as a transport failure regardless of
+     * the httpCode: status null, body null, ok() false.
+     */
+    public function testMidTransferDeathIsATransportFailureNotAFalseSuccess(): void
+    {
+        $client = new HttpClient(10, null, null, true, self::silentSink());
+        $result = $client->get(self::endpoint('/truncated'));
+
+        $this->assertNull(
+            $result->status,
+            'A nonzero curl_errno must force the transport-failure shape regardless of httpCode.'
+        );
+        $this->assertNull($result->body, 'A dead transfer never carries a body.');
+        $this->assertFalse($result->ok(), 'ok() must never be TRUE for a transfer that never completed.');
+    }
+
+    /**
+     * musicbrainz-008 (WRITEFUNCTION mode, byte budget above the delivered
+     * fragment): the image legs accumulate chunks through the write callback.
+     * Before the fix, the partial buffer rode back as a COMPLETE 200 — a
+     * truncated cover body persisted as if intact. Here the budget (200 KB)
+     * admits the whole 22-byte fragment, so the deliberate too-large abort
+     * does NOT fire; the transfer then dies CURLE_PARTIAL_FILE, and the errno
+     * law must still refuse it — the partial body is never returned as a
+     * complete exchange.
+     */
+    public function testPartialWriteFunctionBodyNeverReturnedAsCompleteResponse(): void
+    {
+        $client = new HttpClient(10, null, null, true, self::silentSink());
+        $result = $client->get(self::endpoint('/truncated'), [], [], ['maxResponseBytes' => 200000]);
+
+        $this->assertNull(
+            $result->status,
+            'A mid-transfer death under the byte budget must not complete as a 200.'
+        );
+        $this->assertNull($result->body, 'The partially delivered buffer must never be handed back.');
+        $this->assertFalse($result->isTooLarge(), 'This is a transport death, not our own size refusal.');
+    }
+
+    /**
+     * musicbrainz-008 symmetry: the blocking leg now emits the transport-cause
+     * diagnostic the async leg already carries [phlix-musicbrainz-051] — the
+     * generic status===null reading upstream can never recover WHICH failure
+     * fired. The cause identity is the cURL error number, surfaced on the
+     * shared diagnostic sink exactly as the async error arrival is.
+     */
+    public function testBlockingTransportErrorSurfacesCauseDiagnostic(): void
+    {
+        $records = [];
+        $sink = static function (string $event, array $context) use (&$records): void {
+            $records[] = ['event' => $event, 'context' => $context];
+        };
+
+        $client = new HttpClient(10, null, null, true, $sink);
+        $result = $client->get(self::endpoint('/truncated'));
+
+        $this->assertNull($result->status);
+        $this->assertCount(1, $records, 'The blocking leg reports the transport death exactly once.');
+        $this->assertSame('MusicBrainz: blocking transport error', $records[0]['event']);
+        $this->assertMatchesRegularExpression(
+            '/\Acurl_errno:[1-9][0-9]*\z/',
+            $records[0]['context']['cause'],
+            'The cause identity must be a NONZERO cURL error number (the transport knows which failure fired).'
+        );
+        $this->assertNotSame('', $records[0]['context']['error'], 'The cURL error message rides the diagnostic line.');
+        $this->assertStringContainsString(
+            '/truncated',
+            $records[0]['context']['target'],
+            'The scrubbed dial target rides the diagnostic line, as on the async leg.'
+        );
+    }
+
+    /**
+     * Hand the exact option array the blocking leg installs to curl_setopt_array
+     * to the capture seam. The fence lives in get(), not getBlocking(), so a
+     * loopback target reaches the capture leg under EITHER posture; the
+     * production-posture dial then self-refuses on PROTOCOLS, which is fine —
+     * the assertions read back what was installed, never the transfer result.
+     * A silent transport sink keeps the deliberate off-posture refusal from
+     * writing to error_log.
+     *
+     * @return array<int|string, mixed>
+     */
+    private function captureBlockingOptions(bool $allowLoopbackHttp): array
+    {
+        $captured = null;
+        $silent = static function (string $event, array $context): void {
+            unset($event, $context);
+        };
+
+        $client = new HttpClient(10, null, null, $allowLoopbackHttp, $silent);
+        $client->setBlockingOptionsSinkForTesting(static function (array $options) use (&$captured): void {
+            $captured = $options;
+        });
+
+        $getBlocking = new \ReflectionMethod(HttpClient::class, 'getBlocking');
+        $getBlocking->invoke($client, self::endpoint('/get'), [], []);
+
+        $this->assertIsArray($captured, 'The blocking leg must hand its option map to the capture seam.');
+
+        return $captured;
+    }
+
+    /**
+     * S-mb-008 transport-hardening floor [musicbrainz-013/-024/-029/-030]:
+     * the blocking leg installs a signal-safe posture, a bounded connect
+     * timeout separate from the total transfer timeout, an explicit TLS 1.2
+     * floor, and a deterministic direct-dial proxy posture. None of these is
+     * observable over a local socket, so they are pinned by reading back the
+     * installed options. The existing MBS-17 verify trio is re-asserted here
+     * so the whole hardening floor lives in one mutation-toothed capture.
+     */
+    public function testBlockingLegInstallsTheTransportHardeningFloor(): void
+    {
+        $connectBound = (new \ReflectionClass(HttpClient::class))->getConstant('CONNECT_TIMEOUT_SECONDS');
+        $this->assertSame(5, $connectBound, 'Connect-timeout bound drifted (musicbrainz-024).');
+
+        $options = $this->captureBlockingOptions(false);
+
+        $this->assertTrue($options[CURLOPT_NOSIGNAL] ?? null, 'libcurl must not re-arrange worker signals (musicbrainz-013).');
+        $this->assertSame(
+            $connectBound,
+            $options[CURLOPT_CONNECTTIMEOUT] ?? null,
+            'The connect phase gets its own bound (musicbrainz-024).'
+        );
+        $this->assertSame(
+            CURL_SSLVERSION_TLSv1_2,
+            $options[CURLOPT_SSLVERSION] ?? null,
+            'TLS 1.2 floor is installed (musicbrainz-029).'
+        );
+        $this->assertArrayHasKey(CURLOPT_PROXY, $options, 'Proxy posture must be explicit, not env-inherited.');
+        $this->assertSame('', $options[CURLOPT_PROXY], 'Both legs dial direct — a blank proxy declines the environment (musicbrainz-030).');
+        $this->assertTrue($options[CURLOPT_SSL_VERIFYPEER] ?? false, 'MBS-17 chain verification stays asserted.');
+        $this->assertSame(2, $options[CURLOPT_SSL_VERIFYHOST] ?? null, 'MBS-17 name verification stays asserted.');
+    }
+
+    /**
+     * musicbrainz-034: the cleartext-HTTP protocol bit exists ONLY for the
+     * loopback-fixture seam. Under production posture (allowLoopbackHttp
+     * false) the installed PROTOCOLS admits HTTPS alone — matching the
+     * trust fence one layer up instead of allowing the very scheme the
+     * security story forbids. The REDIR_PROTOCOLS floor is HTTPS-only in both
+     * postures: a network-supplied Location may never downgrade the exchange.
+     */
+    public function testHttpProtocolBitIsScopedToTheLoopbackSeam(): void
+    {
+        $production = $this->captureBlockingOptions(false);
+        $this->assertSame(
+            CURLPROTO_HTTPS,
+            $production[CURLOPT_PROTOCOLS] ?? null,
+            'Production posture must not admit cleartext HTTP at the protocol layer (musicbrainz-034).'
+        );
+        $this->assertSame(
+            CURLPROTO_HTTPS,
+            $production[CURLOPT_REDIR_PROTOCOLS] ?? null,
+            'Redirect targets stay HTTPS-pinned in production.'
+        );
+
+        $fixture = $this->captureBlockingOptions(true);
+        $this->assertSame(
+            CURLPROTO_HTTPS | CURLPROTO_HTTP,
+            $fixture[CURLOPT_PROTOCOLS] ?? null,
+            'Only the loopback-fixture seam admits the HTTP bit, so the php -S legs can dial.'
+        );
+        $this->assertSame(
+            CURLPROTO_HTTPS,
+            $fixture[CURLOPT_REDIR_PROTOCOLS] ?? null,
+            'Even the fixture posture never follows a redirect into cleartext.'
+        );
+    }
+
     public function testGetReturnsNullOnTimeout(): void
     {
         // Declared last: the single-threaded built-in server spends the
         // router's 2s sleep finishing this request; nothing queues behind it.
-        $client = new HttpClient(1, null, null, true);
+        $client = new HttpClient(1, null, null, true, self::silentSink());
         $result = $client->get(self::endpoint('/delay/2'));
 
         $this->assertNull($result->status);

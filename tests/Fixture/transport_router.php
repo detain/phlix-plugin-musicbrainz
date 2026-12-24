@@ -24,6 +24,11 @@
  *                  https, so only the followRedirects=false fence stands)
  *   /final        -> 200 'final-body' (the redirect target)
  *   /bytes/N      -> 200 with an exactly N-byte body (byte-budget leg)
+ *   /truncated    -> 200 announcing a large Content-Length but delivering a
+ *                  few bytes before EOF, so libcurl dies mid-transfer
+ *                  (CURLE_PARTIAL_FILE) with httpCode already 200 — the
+ *                  mid-transfer-failure shape musicbrainz-008 must classify
+ *                  as a transport failure, never a complete 200
  *
  * This file is test scaffolding only — production code must never route here.
  *
@@ -129,6 +134,18 @@ if ($path === '/final') {
 
 if (preg_match('#^/bytes/(\d+)$#', $path, $matches) === 1) {
     echo str_repeat('x', min((int)$matches[1], 10 * 1024 * 1024));
+    return;
+}
+
+// [musicbrainz-008] Mid-transfer death leg: announce a Content-Length far
+// larger than the bytes actually written, then let the request end. libcurl
+// reads the 200 + headers, starts the body, hits EOF short of the declared
+// length and aborts with CURLE_PARTIAL_FILE while httpCode is already 200 —
+// exactly the shape the old post-exec block returned as a false success
+// (RETURNTRANSFER) or as a complete-200 partial buffer (WRITEFUNCTION).
+if ($path === '/truncated') {
+    header('Content-Length: 100000');
+    echo 'partial-body-fragment';
     return;
 }
 

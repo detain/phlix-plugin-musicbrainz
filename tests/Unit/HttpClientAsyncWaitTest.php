@@ -771,6 +771,45 @@ final class HttpClientAsyncWaitTest extends TestCase
         $this->assertCount(2, $client->dials, 'Both exchanges ride the one shared client.');
     }
 
+    /**
+     * [musicbrainz-029] The async leg mirrors the blocking leg's TLS floor:
+     * the stream-context ssl section carries the MBS-17 verify trio AND a
+     * crypto_method that floors the handshake at TLS 1.2, so a downgrade
+     * MITM on the trust set cannot negotiate anything weaker on EITHER leg.
+     * The factory receives the full config array, so this pins what the
+     * transport actually hands the library (no network, no resident runtime).
+     */
+    public function testAsyncClientConfigMirrorsTheTlsFloor(): void
+    {
+        $client = $this->scriptClient('respond', $this->makeResponse(200, 'ok'));
+        $config = null;
+        $http = new HttpClient(
+            15,
+            static function (array $capturedConfig) use ($client, &$config): object {
+                $config = $capturedConfig;
+
+                return $client;
+            },
+            static function (int $microseconds): void {
+                unset($microseconds);
+            }
+        );
+
+        $http->get('https://musicbrainz.org/ws/2/artist/a');
+
+        $this->assertIsArray($config, 'The factory must receive the transport config.');
+        $ssl = $config['context']['ssl'] ?? null;
+        $this->assertIsArray($ssl, 'The async leg asserts an ssl stream context (MBS-17).');
+        $this->assertTrue($ssl['verify_peer'] ?? false, 'Peer-chain verification stays asserted.');
+        $this->assertTrue($ssl['verify_peer_name'] ?? false, 'Peer-name verification stays asserted.');
+        $this->assertFalse($ssl['allow_self_signed'] ?? true, 'Self-signed stays refused.');
+        $this->assertSame(
+            STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT,
+            $ssl['crypto_method'] ?? null,
+            'The TLS 1.2 floor is mirrored from the blocking leg (musicbrainz-029).'
+        );
+    }
+
     public function testSharedAsyncClientKeepsAbandonedExchangeInertAndNextExchangeClean(): void
     {
         $client = $this->scriptClient('hang');

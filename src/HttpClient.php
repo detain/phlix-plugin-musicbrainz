@@ -59,6 +59,20 @@ namespace Phlix\Plugin\MusicBrainz;
  * (system CA bundle / php.ini openssl.cafile) — that part is deliberately
  * trust-in-host-defaults.
  *
+ * Transport hardening (S-mb-008 bundle): the blocking leg installs
+ * CURLOPT_NOSIGNAL so libcurl never re-arranges signal dispositions under
+ * the resident worker [musicbrainz-013], a bounded CURLOPT_CONNECTTIMEOUT
+ * separate from the total transfer timeout [musicbrainz-024], a TLS 1.2
+ * floor (CURLOPT_SSLVERSION, mirrored by the async stream context's
+ * crypto_method) [musicbrainz-029], a deterministic direct-dial proxy
+ * posture — blank CURLOPT_PROXY, since the async leg carries no proxy
+ * support either [musicbrainz-030] — and admits the cleartext-HTTP
+ * protocol bit ONLY through the loopback-fixture seam [musicbrainz-034].
+ * A nonzero curl_errno is decisive [musicbrainz-008]: a transfer that
+ * died is the transport-failure shape regardless of the httpCode the wire
+ * had already announced, and a partial WRITEFUNCTION buffer never rides
+ * back as a complete 200.
+ *
  * @package Phlix\Plugin\MusicBrainz
  */
 final class HttpClient implements HttpClientInterface
@@ -119,6 +133,17 @@ final class HttpClient implements HttpClientInterface
     private bool $asyncSeamInjected;
 
     /**
+     * [S-mb-008] Test seam: recorder for the exact option array the blocking
+     * leg hands to curl_setopt_array(), so the transport-hardening floor is
+     * pinned by captured-options assertions (no local socket can show
+     * NOSIGNAL/CONNECTTIMEOUT/SSLVERSION/PROXY on the wire). Production
+     * never installs it; see {@see self::setBlockingOptionsSinkForTesting()}.
+     *
+     * @var (callable(array<int|string, mixed>): void)|null
+     */
+    private $blockingOptionsSink = null;
+
+    /**
      * Fixture-only posture: also permit cleartext http to a loopback host
      * (the `php -S` transport fixtures). Production never sets it.
      */
@@ -177,6 +202,28 @@ final class HttpClient implements HttpClientInterface
             };
         $this->asyncWaitClock = $asyncWaitClock
             ?? static fn (): int => hrtime(true);
+    }
+
+    /**
+     * Install a recorder for the exact option array the blocking leg hands
+     * to curl_setopt_array() [S-mb-008].
+     *
+     * @internal Host code must NEVER call this. The transport-hardening
+     *           floor (NOSIGNAL, CONNECTTIMEOUT, SSLVERSION, the blank
+     *           PROXY, the seam-scoped PROTOCOLS) is not observable over a
+     *           local `php -S` socket — the wire cannot show that a signal
+     *           disposition was left alone or that a proxy was declined —
+     *           so the suite pins each by reading back the options the
+     *           transport actually installs. Production passes nothing and
+     *           the capture leg is skipped entirely.
+     *
+     * @param (callable(array<int|string, mixed>): void)|null $sink
+     *
+     * @return void
+     */
+    public function setBlockingOptionsSinkForTesting(?callable $sink): void
+    {
+        $this->blockingOptionsSink = $sink;
     }
 
     /**
@@ -264,6 +311,16 @@ final class HttpClient implements HttpClientInterface
      * transport never bounded.
      */
     private const MAX_RESPONSE_HEADER_VALUE_BYTES = 8192;
+
+    /**
+     * [musicbrainz-024] Bound on the CONNECT phase of a blocking-leg dial,
+     * in seconds, separate from the total CURLOPT_TIMEOUT. A dual-stack
+     * host with a black-holed AAAA (or SYN-silent IPv4) used to burn the
+     * whole 15 s transfer budget per attempt, and the redirect walk (≤3)
+     * plus the image walk (≤5) multiply that term per item. 5 s is generous
+     * for any real MusicBrainz / Cover Art Archive / archive.org peer.
+     */
+    private const CONNECT_TIMEOUT_SECONDS = 5;
 
     /**
      * Resolve a Location against the current URL: absolute, protocol-relative
@@ -447,6 +504,11 @@ final class HttpClient implements HttpClientInterface
                     'verify_peer' => true,
                     'verify_peer_name' => true,
                     'allow_self_signed' => false,
+                    // [musicbrainz-029] TLS floor mirrored from the blocking
+                    // leg's CURLOPT_SSLVERSION: client-side crypto_method is
+                    // a MINIMUM, so TLS 1.3 stays admissible and nothing
+                    // below 1.2 is.
+                    'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT,
                 ],
             ],
         ]);
@@ -634,6 +696,28 @@ final class HttpClient implements HttpClientInterface
                 'target' => Log::logSafe($url),
                 'cause' => Log::logSafe(get_class($cause)),
                 'error' => Log::logSafe($cause->getMessage()),
+            ]);
+        } catch (\Throwable $diagnostic) {
+            unset($diagnostic);
+        }
+    }
+
+    /**
+     * The blocking transport's diagnostic line [musicbrainz-008]: the same
+     * shape as {@see self::reportTransportEvent()} — one event, the scrubbed
+     * dial target, and the cause identity — except the blocking cause is a
+     * cURL error number and its message rather than a Throwable. Best-effort
+     * by the same law: a sink throw never re-opens an exchange this call
+     * sits behind; the failure shape is already decided.
+     */
+    private function reportBlockingTransportError(string $url, int $errno, string $error): void
+    {
+        $sink = $this->transportLogSink;
+        try {
+            $sink('MusicBrainz: blocking transport error', [
+                'target' => Log::logSafe($url),
+                'cause' => Log::logSafe('curl_errno:' . $errno),
+                'error' => Log::logSafe($error),
             ]);
         } catch (\Throwable $diagnostic) {
             unset($diagnostic);
@@ -853,6 +937,13 @@ final class HttpClient implements HttpClientInterface
      * Carries the HTTP status and the rate-limiting/conditional-headers
      * upstream; bodies are returned only for 2xx-3xx exchanges.
      *
+     * A nonzero curl_errno after the transfer is decisive [musicbrainz-008]:
+     * the exchange never completed whatever status the wire had already
+     * announced, so it yields the transport-failure shape — with the cause
+     * on the transport's own diagnostic line, symmetric with the async leg
+     * [phlix-musicbrainz-051] — never a status-carrying response, and never
+     * a partially delivered WRITEFUNCTION buffer as a complete 200.
+     *
      * @param array<string, string> $headers
      * @param array<string, mixed> $options
      */
@@ -900,13 +991,29 @@ final class HttpClient implements HttpClientInterface
             CURLOPT_URL => $url,
             CURLOPT_RETURNTRANSFER => $maxResponseBytes === 0,
             CURLOPT_TIMEOUT => $this->timeout,
+            // [musicbrainz-013] Without this, libcurl installs SIGALRM-based
+            // DNS/alarm timeouts: a resident Workerman/Swoole worker owns its
+            // signal dispositions and the transfer must not re-arrange them
+            // underneath it. All timeouts here stay alarm-free. (The stub
+            // types this option as bool; true is curl's 1.)
+            CURLOPT_NOSIGNAL => true,
+            // [musicbrainz-024] The connect phase gets its own bound — see
+            // the constant's docblock.
+            CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT_SECONDS,
             // Never let a URL (or a redirect chain) cross into file://,
             // gopher:// or any other protocol handler libcurl offers beyond
             // HTTP(S), and pin REDIRECT targets to HTTPS outright: a
             // network-supplied Location may not downgrade a secured exchange
             // to plain http (the cover-art walk re-gates hops itself; every
-            // other caller rides this floor too).
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS | CURLPROTO_HTTP,
+            // other caller rides this floor too). [musicbrainz-034] The
+            // cleartext-HTTP bit is seam-scoped: it exists ONLY for the
+            // loopback `php -S` fixtures ($allowLoopbackHttp, never set in
+            // production), so the protocol set the transport actually
+            // installs matches the trust fence one layer up instead of
+            // admitting the very scheme the security story forbids.
+            CURLOPT_PROTOCOLS => $this->allowLoopbackHttp
+                ? CURLPROTO_HTTPS | CURLPROTO_HTTP
+                : CURLPROTO_HTTPS,
             CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
             // get() follows hop by hop and re-gates each Location (MBS-2).
             CURLOPT_FOLLOWLOCATION => false,
@@ -915,6 +1022,17 @@ final class HttpClient implements HttpClientInterface
             // certificate name (SNI is derived from the URL host by libcurl).
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
+            // [musicbrainz-029] TLS 1.2 floor: the constant is a MINIMUM in
+            // libcurl semantics ("TLS 1.2 or later"), so the maximum stays
+            // at the platform default and TLS 1.3 is still negotiable.
+            CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_2,
+            // [musicbrainz-030] Deterministic proxy posture: the async leg
+            // has no proxy support at all, so a blocking leg that silently
+            // inherited http_proxy/https_proxy from the environment would
+            // make the dial path venue-dependent. Both legs now always dial
+            // direct — the blank string is libcurl's explicit "no proxy,
+            // ignore the environment".
+            CURLOPT_PROXY => '',
             CURLOPT_HTTPHEADER => $this->buildHeaders($headers),
             CURLOPT_USERAGENT => $userAgent,
             CURLOPT_HEADERFUNCTION => static function (
@@ -974,13 +1092,40 @@ final class HttpClient implements HttpClientInterface
             };
         }
 
+        if ($this->blockingOptionsSink !== null) {
+            // [S-mb-008] Test seam: capture the exact option array handed to
+            // curl_setopt_array() — the hardening floor is pinned by reading
+            // back what the transport installs, not by wire behavior that
+            // cannot observe it.
+            ($this->blockingOptionsSink)($curlOptions);
+        }
+
         curl_setopt_array($ch, $curlOptions);
 
         $response = curl_exec($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $errno = curl_errno($ch);
 
         if ($tooLarge) {
             return HttpResponse::contentTooLarge();
+        }
+
+        if ($errno !== 0) {
+            // [musicbrainz-008] A nonzero curl_errno means the exchange
+            // NEVER COMPLETED — whatever httpCode the wire had already
+            // announced. Before this law, a transfer that died after the
+            // status line surfaced as HttpResponse(200, null) whose ok()
+            // reads TRUE (silent per-item loss, no log line), and in
+            // WRITEFUNCTION mode the partially delivered buffer rode back
+            // as a complete 200 (a truncated cover persisted as if intact).
+            // The deliberate budget abort above is exempt: that refusal is
+            // our own, already classified as contentTooLarge. Everything
+            // else dies here, as the transport-failure shape, with the
+            // cause identity on the transport's diagnostic line — the
+            // symmetric posture the async leg keeps [phlix-musicbrainz-051].
+            $this->reportBlockingTransportError($url, $errno, (string) curl_error($ch));
+
+            return HttpResponse::failure();
         }
 
         if ($headerOverflow) {
