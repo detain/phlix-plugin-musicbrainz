@@ -316,6 +316,150 @@ final class HttpClientAsyncWaitTest extends TestCase
         $this->assertSame('application/json', $lowerSecond['accept']);
     }
 
+    /**
+     * [S-mb-021 / phlix-musicbrainz-032] End-to-end through the public get():
+     * a JSON-leg auto-follow onto archive.org is admitted ONLY inside the
+     * release the exchange was bound to. The scripted two-leg client stands
+     * in for the loop (nothing here dials a socket): the second leg is
+     * recorded only if the transport fence actually admits the hop, so the
+     * dials list IS the refusal proof.
+     *
+     * @param array<string, mixed>  $options   transport option bag
+     * @param array<string, object> $responses URL => canned response
+     *
+     * @return array{0: HttpResponse, 1: list<string>} result + dialed URLs
+     */
+    private function walkWithBinding(array $options, array $responses): array
+    {
+        $client = new class ($responses) {
+            /** @var list<string> */
+            public array $dialed = [];
+
+            /** @param array<string, object> $responses */
+            public function __construct(private readonly array $responses)
+            {
+            }
+
+            /**
+             * @param array<string, mixed> $options
+             */
+            public function request(string $url, array $options = []): void
+            {
+                $this->dialed[] = $url;
+
+                /** @var callable(object): void $success */
+                $success = $options['success'];
+                $success($this->responses[$url]);
+            }
+        };
+
+        $http = new HttpClient(
+            1,
+            static fn (array $config): object => $client,
+            static function (int $microseconds): void {
+                unset($microseconds);
+            },
+            false,
+            static function (string $event, array $context): void {
+                unset($event, $context);
+            }
+        );
+
+        $result = $http->get(
+            'https://coverartarchive.org/release/' . self::BOUND_MBID,
+            ['User-Agent' => 'phlix-async-test/1.0 (https://example.invalid/ua)'],
+            [],
+            $options
+        );
+
+        return [$result, $client->dialed];
+    }
+
+    /** The release every binding walk below asks for, and a decoy item owner. */
+    private const BOUND_MBID = 'f1409172-1d05-42d5-83ea-f703bb3beedb';
+    private const FOREIGN_MBID = '0a0b0c0d-0e0f-40a1-8b2c-3d4e5f607182';
+
+    public function testBoundWalkFollowsArchiveOrgHopOfTheRequestedRelease(): void
+    {
+        $item = 'https://archive.org/download/mbid-' . self::BOUND_MBID . '/image.bin';
+        [$result, $dialed] = $this->walkWithBinding(
+            [HttpClient::OPTION_ARCHIVE_ORG_MBID => self::BOUND_MBID],
+            [
+                'https://coverartarchive.org/release/' . self::BOUND_MBID
+                    => $this->makeResponse(302, '', ['location' => $item]),
+                $item => $this->makeResponse(200, 'ITEM-BYTES'),
+            ]
+        );
+
+        $this->assertSame(200, $result->status);
+        $this->assertSame('ITEM-BYTES', $result->body);
+        $this->assertSame(
+            ['https://coverartarchive.org/release/' . self::BOUND_MBID, $item],
+            $dialed,
+            'The bound hop must be followed.'
+        );
+    }
+
+    public function testBoundWalkRefusesArchiveOrgHopOfAForeignRelease(): void
+    {
+        // The acceptance leg: a compromised CAA reply steering the auto-
+        // follow onto ANOTHER release's item dies at the fence — the 3xx is
+        // handed back undialed, no socket is opened for the foreign item.
+        $foreign = 'https://archive.org/download/mbid-' . self::FOREIGN_MBID . '/image.bin';
+        [$result, $dialed] = $this->walkWithBinding(
+            [HttpClient::OPTION_ARCHIVE_ORG_MBID => self::BOUND_MBID],
+            [
+                'https://coverartarchive.org/release/' . self::BOUND_MBID
+                    => $this->makeResponse(302, '', ['location' => $foreign]),
+            ]
+        );
+
+        $this->assertSame(302, $result->status, 'The refused hop hands the completed 3xx back.');
+        $this->assertSame('', $result->body, 'A foreign item must never be dialed.');
+        $this->assertSame(
+            ['https://coverartarchive.org/release/' . self::BOUND_MBID],
+            $dialed,
+            'Exactly one dial: the fence refused the second leg.'
+        );
+    }
+
+    public function testUnboundWalkKeepsTheCoarseShapeLaw(): void
+    {
+        // The option only ever TIGHTENS: with no binding the pre-032 coarse
+        // law stands and any /download/mbid-* item is dialed (the API
+        // layer's cover-art gate binds the image walk separately).
+        $foreign = 'https://archive.org/download/mbid-' . self::FOREIGN_MBID . '/image.bin';
+        [$result, $dialed] = $this->walkWithBinding(
+            [],
+            [
+                'https://coverartarchive.org/release/' . self::BOUND_MBID
+                    => $this->makeResponse(302, '', ['location' => $foreign]),
+                $foreign => $this->makeResponse(200, 'COARSE'),
+            ]
+        );
+
+        $this->assertSame(200, $result->status);
+        $this->assertCount(2, $dialed, 'Without a binding the shape law alone gates the hop.');
+    }
+
+    public function testMalformedBindingBindsNothingAndKeepsTheCoarseLaw(): void
+    {
+        // A junk option value must not open the fence (it matches no item
+        // directory) and must not close it either — it is read as absent.
+        $foreign = 'https://archive.org/download/mbid-' . self::FOREIGN_MBID . '/image.bin';
+        [$result, $dialed] = $this->walkWithBinding(
+            [HttpClient::OPTION_ARCHIVE_ORG_MBID => 'not-an-mbid/../'],
+            [
+                'https://coverartarchive.org/release/' . self::BOUND_MBID
+                    => $this->makeResponse(302, '', ['location' => $foreign]),
+                $foreign => $this->makeResponse(200, 'COARSE'),
+            ]
+        );
+
+        $this->assertSame(200, $result->status);
+        $this->assertCount(2, $dialed, 'A malformed binding degrades to the coarse law, never to a refusal.');
+    }
+
     public function testAsyncLegConvertsResponseStatusAndSurfacesHeaders(): void
     {
         $client = $this->scriptClient('respond', $this->makeResponse(304, '', ['etag' => '"v1"']));

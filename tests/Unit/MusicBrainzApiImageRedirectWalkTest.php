@@ -29,6 +29,7 @@ declare(strict_types=1);
 namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
 use PHPUnit\Framework\TestCase;
+use Phlix\Plugin\MusicBrainz\HttpClient;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
 use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
@@ -253,11 +254,17 @@ final class MusicBrainzApiImageRedirectWalkTest extends TestCase
             if ($dial['url'] === self::LISTING) {
                 // The listing is a JSON leg: no redirect fence (its URL is
                 // from the API docs, not remote data) but the MBS-3 JSON
-                // byte budget every requestCached() exchange carries.
+                // byte budget every requestCached() exchange carries — plus,
+                // since S-mb-021, the release binding that tightens the
+                // transport's own archive.org hops to this release
+                // (phlix-musicbrainz-032).
                 $this->assertSame(
-                    ['maxResponseBytes' => 16777216],
+                    [
+                        'maxResponseBytes' => 16777216,
+                        HttpClient::OPTION_ARCHIVE_ORG_MBID => self::MBID,
+                    ],
                     $dial['options'],
-                    'The listing leg carries the JSON byte budget and nothing else.'
+                    'The listing leg carries the JSON byte budget and the release binding.'
                 );
 
                 continue;

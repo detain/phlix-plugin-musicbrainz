@@ -243,6 +243,14 @@ final class HttpClient implements HttpClientInterface
      * stated at both call sites, and the per-host ledgers
      * (SharedRateLedger::reserveSlotMs + MusicBrainzApi's statics) key
      * every reservation by the dialed host.
+     *
+     * Binding law [S-mb-021 / phlix-musicbrainz-032]: a caller that knows
+     * which release this exchange serves passes
+     * {@see self::OPTION_ARCHIVE_ORG_MBID}, and the fence then refuses every
+     * archive.org target — initial or hop — outside that release's item
+     * directory. That is the same identity the cover-art walk enforces
+     * hop-by-hop in the API layer, so a JSON-leg auto-follow can no longer
+     * be steered onto someone else's item by a compromised upstream reply.
      */
     public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
     {
@@ -254,7 +262,15 @@ final class HttpClient implements HttpClientInterface
         // every URL either transport dials, the initial target and every
         // redirect hop alike. Neither transport auto-follows: each dials
         // with redirects disabled and this loop re-gates each Location.
-        if (!$this->isAllowedTarget($url, false)) {
+        // [S-mb-021 / phlix-musicbrainz-032] One binding for the whole walk:
+        // a caller that knows WHICH release this exchange is about names it
+        // through OPTION_ARCHIVE_ORG_MBID, and every archive.org target
+        // below — the initial dial and each re-gated hop alike — must then
+        // sit inside that release's own item directory. Absent, the coarse
+        // shape law stands (see ARCHIVE_ORG_HOST).
+        $archiveOrgMbid = self::archiveOrgBinding($options);
+
+        if (!$this->isAllowedTarget($url, false, $archiveOrgMbid)) {
             return HttpResponse::failure();
         }
 
@@ -281,7 +297,7 @@ final class HttpClient implements HttpClientInterface
             // Hops are https-only even in fixture posture: a network-supplied
             // Location may never downgrade the exchange. A refused hop hands
             // the completed 3xx back, undialed.
-            if ($next === null || !$this->isAllowedTarget($next, true)) {
+            if ($next === null || !$this->isAllowedTarget($next, true, $archiveOrgMbid)) {
                 return $response;
             }
 
@@ -826,15 +842,32 @@ final class HttpClient implements HttpClientInterface
      * archive.org item URLs — refusing the host outright made cover fetch
      * fail 100% on the live service. The transport therefore admits https
      * archive.org (and subdomains, from any data node) ONLY on the mbid
-     * item-download shape below. The transport cannot know WHICH release
-     * was asked for; that exact mbid binding is the API layer's cover-art
-     * gate (MusicBrainzApi::isSafeCoverArtUrl). This leg carries the coarse
-     * shape law: nothing outside /download/mbid-* is dialable on
-     * archive.org, so a confused or poisoned hop can never turn the
-     * transport into a general-purpose archive.org fetcher, and lookalike
-     * suffixes stay outside the trust.
+     * item-download shape below. The transport has no idea WHICH release
+     * was asked for, so by default this leg carries the coarse shape law:
+     * nothing outside /download/mbid-* is dialable on archive.org, so a
+     * confused or poisoned hop can never turn the transport into a
+     * general-purpose archive.org fetcher, and lookalike suffixes stay
+     * outside the trust. A caller that DOES know can tighten it: pass
+     * {@see self::OPTION_ARCHIVE_ORG_MBID} and the shape law becomes an
+     * identity law — the item directory must name that release — which is
+     * what the API layer's cover-art gate (MusicBrainzApi::isSafeCoverArtUrl)
+     * already enforces on the image walk (phlix-musicbrainz-032).
      */
     private const ARCHIVE_ORG_HOST = 'archive.org';
+
+    /**
+     * Transport option [phlix-musicbrainz-032]: the release MBID an
+     * archive.org leg must be bound to. When present and well-formed, every
+     * archive.org target the fence admits has to sit inside
+     * `/download/mbid-<that-mbid>/` — a compromised Cover Art Archive reply
+     * can then steer a hop only to the item of the release actually asked
+     * for, never to another release's bytes. A malformed value binds
+     * NOTHING: the coarse shape law stands, because the option is a
+     * tightening, not a second gate the caller has to pass to be served.
+     * The value is case-folded like the rest of the leg (MBIDs are
+     * hexadecimal and archive.org item slugs are case-folded).
+     */
+    public const OPTION_ARCHIVE_ORG_MBID = 'archiveOrgReleaseMbid';
 
     /**
      * Lowercase path prefix of the archive.org leg (see ARCHIVE_ORG_HOST):
@@ -842,6 +875,18 @@ final class HttpClient implements HttpClientInterface
      * mbid-<uuid> release items.
      */
     private const ARCHIVE_ORG_DOWNLOAD_PREFIX = '/download/mbid-';
+
+    /**
+     * Canonical MusicBrainz entity ID shape (M-MUSICBRAINZ-11): an MBID is
+     * always a UUID, so anything else must never be built into an item
+     * prefix. Declared on the transport because a release binding is only
+     * load-bearing once the fence can tell a real MBID from junk
+     * ([S-mb-021 / phlix-musicbrainz-032], see OPTION_ARCHIVE_ORG_MBID);
+     * MusicBrainzApi::MBID_PATTERN IS this const, so the API path gate and
+     * the transport binding gate read one grammar.
+     */
+    public const MBID_PATTERN =
+        '#^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$#i';
 
     /**
      * Canonical DNS spelling law (S-musicbrainz-11): the character class
@@ -914,8 +959,12 @@ final class HttpClient implements HttpClientInterface
      * ARCHIVE_ORG_HOST). An unparseable URL is illegal — refuse. In the
      * fixture posture ($allowLoopbackHttp, never production) an initial
      * (non-hop) target may additionally be http to a loopback host.
+     *
+     * @param string|null $archiveOrgMbid Release MBID the archive.org leg is
+     *   bound to (see OPTION_ARCHIVE_ORG_MBID); null leaves the coarse shape
+     *   law in force.
      */
-    private function isAllowedTarget(string $url, bool $isHop): bool
+    private function isAllowedTarget(string $url, bool $isHop, ?string $archiveOrgMbid = null): bool
     {
         $parts = parse_url($url);
         if (!is_array($parts)) {
@@ -963,10 +1012,62 @@ final class HttpClient implements HttpClientInterface
         if (self::hostMatchesTrustedDomain($host, self::ARCHIVE_ORG_HOST)) {
             $path = strtolower((string)($parts['path'] ?? ''));
 
+            // [S-mb-021 / phlix-musicbrainz-032] A supplied binding turns the
+            // coarse shape law into an identity law: the hop may name any
+            // item of THIS release, and no other release's. Without a
+            // binding the transport cannot know whose item is legitimate, so
+            // the shape law stands — and the API layer's cover-art gate
+            // still binds every image hop exactly.
+            if ($archiveOrgMbid !== null) {
+                return self::pathIsArchiveOrgItemOf($path, $archiveOrgMbid);
+            }
+
             return str_starts_with($path, self::ARCHIVE_ORG_DOWNLOAD_PREFIX);
         }
 
         return false;
+    }
+
+    /**
+     * The archive.org item-directory law, declared ONCE for both fences
+     * (phlix-musicbrainz-032): a lowercased parse_url path is an item of
+     * $releaseMbid only when it begins with
+     * `/download/mbid-<releaseMbid>/`. A malformed MBID matches nothing —
+     * no prefix is ever built out of a junk identifier.
+     * `MusicBrainzApi::isArchiveOrgItemOf()` composes this same predicate,
+     * so the transport fence and the cover-art gate cannot drift apart on
+     * the leg that decides whose bytes may be dialed.
+     *
+     * @param string $lowercasePath lowercased path component of the target
+     * @param string $releaseMbid   the release the leg must belong to
+     */
+    public static function pathIsArchiveOrgItemOf(string $lowercasePath, string $releaseMbid): bool
+    {
+        if (preg_match(self::MBID_PATTERN, $releaseMbid) !== 1) {
+            return false;
+        }
+
+        $itemPrefix = self::ARCHIVE_ORG_DOWNLOAD_PREFIX . strtolower($releaseMbid) . '/';
+
+        return str_starts_with($lowercasePath, $itemPrefix);
+    }
+
+    /**
+     * Read the optional release binding out of the transport option bag
+     * (OPTION_ARCHIVE_ORG_MBID). Only a well-formed MBID string binds: any
+     * other value — absent, junk, wrong type — yields null and leaves the
+     * coarse shape law in force. The option can only ever TIGHTEN the
+     * fence, never open it.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function archiveOrgBinding(array $options): ?string
+    {
+        $mbid = $options[self::OPTION_ARCHIVE_ORG_MBID] ?? null;
+
+        return is_string($mbid) && preg_match(self::MBID_PATTERN, $mbid) === 1
+            ? $mbid
+            : null;
     }
 
     /**

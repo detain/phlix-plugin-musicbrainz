@@ -40,6 +40,12 @@ interface HttpClientInterface
      *        - `maxResponseBytes` (int, absent/0 = unbounded): once the body
      *          would exceed this budget the exchange aborts and the response
      *          reports {@see HttpResponse::isTooLarge()} with no body.
+     *        - `archiveOrgReleaseMbid` (string, absent = unbound): the
+     *          release MBID every archive.org leg of this exchange is bound
+     *          to. Present and well-formed, an archive.org target outside
+     *          `/download/mbid-<that-mbid>/` is refused — the initial dial
+     *          and each re-gated hop alike. A malformed value binds nothing
+     *          (see HttpClient::OPTION_ARCHIVE_ORG_MBID).
      *
      * @return HttpResponse Status, body and response headers
      */

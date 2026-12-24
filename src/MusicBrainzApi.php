@@ -116,10 +116,13 @@ final class MusicBrainzApi
      * Canonical MusicBrainz entity ID shape (M-MUSICBRAINZ-11): an MBID is
      * always a UUID, so anything else must NEVER be interpolated into a
      * request path — slashes, query marks or fragments in a "supposed" id
-     * rewrite the URL we dial. The format gate is the boundary law.
+     * rewrite the URL we dial. The format gate is the boundary law. The
+     * grammar is declared once on the transport (HttpClient::MBID_PATTERN,
+     * S-mb-021: the fence needs it to read a release binding) and aliased
+     * here, so the API path gate and the transport binding gate can never
+     * drift apart on what counts as an MBID.
      */
-    public const MBID_PATTERN =
-        '#^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$#i';
+    public const MBID_PATTERN = HttpClient::MBID_PATTERN;
 
     /**
      * @var int Maximum concurrent requests per host (bounded limiter).
@@ -765,11 +768,22 @@ final class MusicBrainzApi
      * permanent 400/401/403/500 no longer reads as silence: the singular-
      * genre incident (M-MUSICBRAINZ-11) is exactly the class that hid.
      *
+     * [S-mb-021 / phlix-musicbrainz-032] A caller that knows which release
+     * this exchange is about passes $archiveOrgMbid: the transport fence
+     * then admits archive.org targets (auto-followed hops included) only
+     * inside that release's item directory, so a compromised upstream reply
+     * can no longer steer a JSON-leg hop onto another release's bytes.
+     *
      * @param array<string, string> $headers
      * @param array<string, mixed> $query
+     * @param string|null $archiveOrgMbid Release MBID the archive.org leg binds to
      */
-    private function requestCached(string $url, array $headers = [], array $query = []): HttpResponse
-    {
+    private function requestCached(
+        string $url,
+        array $headers = [],
+        array $query = [],
+        ?string $archiveOrgMbid = null
+    ): HttpResponse {
         $key = $url . (count($query) > 0 ? '?' . http_build_query($query) : '');
 
         $expiresAt = self::$negativeCache[$key] ?? null;
@@ -797,11 +811,19 @@ final class MusicBrainzApi
             $conditionalHeaders['If-None-Match'] = $stored['etag'];
         }
 
+        $options = ['maxResponseBytes' => self::MAX_JSON_RESPONSE_BYTES];
+        if ($archiveOrgMbid !== null) {
+            // The transport re-gates every hop of its own walk; the binding
+            // travels with the exchange so the fence applies the identity
+            // law, not just the coarse /download/mbid-* shape law.
+            $options[HttpClient::OPTION_ARCHIVE_ORG_MBID] = $archiveOrgMbid;
+        }
+
         $response = $this->requestWithLimiting(
             $url,
             $conditionalHeaders,
             $query,
-            ['maxResponseBytes' => self::MAX_JSON_RESPONSE_BYTES]
+            $options
         );
         $this->observeRateSignals($response);
 
@@ -1297,9 +1319,16 @@ final class MusicBrainzApi
         }
 
         try {
+            // [S-mb-021 / phlix-musicbrainz-032] This listing leg AUTO-FOLLOWS
+            // inside the transport, and the live CAA shape is a redirect onto
+            // archive.org — so the release binding travels with the exchange:
+            // a poisoned listing can steer the hop only to THIS release's
+            // item directory, never to another release's bytes.
             $response = $this->requestCached(
                 self::COVER_ART_ARCHIVE_URL . "/release/{$releaseMbid}",
-                ['User-Agent' => $this->userAgent]
+                ['User-Agent' => $this->userAgent],
+                [],
+                $releaseMbid
             );
 
             if (!$response->ok() || $response->body === null) {
@@ -1717,9 +1746,13 @@ final class MusicBrainzApi
      * host is archive.org or one of its subdomains (item bytes may be
      * served from any data node) AND the path is inside the requested
      * release's item directory `/download/mbid-<releaseMbid>/`. The
-     * MBID_PATTERN belt keeps this helper from ever building a prefix out
-     * of a malformed identifier — callers only pass acceptMbid-gated MBIDs
-     * today, so the belt is defence-in-depth, not live routing.
+     * directory law itself is HttpClient::pathIsArchiveOrgItemOf() — the
+     * very predicate the transport fence composes for a bound exchange —
+     * so the two fences cannot drift apart on whose item may be dialed
+     * (phlix-musicbrainz-032). The MBID_PATTERN belt inside it keeps this
+     * helper from ever building a prefix out of a malformed identifier —
+     * callers only pass acceptMbid-gated MBIDs today, so the belt is
+     * defence-in-depth, not live routing.
      */
     private static function isArchiveOrgItemOf(?string $host, ?string $path, string $releaseMbid): bool
     {
@@ -1731,13 +1764,7 @@ final class MusicBrainzApi
             return false;
         }
 
-        if (preg_match(self::MBID_PATTERN, $releaseMbid) !== 1) {
-            return false;
-        }
-
-        $itemPrefix = '/download/mbid-' . strtolower($releaseMbid) . '/';
-
-        return str_starts_with(strtolower($path), $itemPrefix);
+        return HttpClient::pathIsArchiveOrgItemOf(strtolower($path), $releaseMbid);
     }
 
     /**

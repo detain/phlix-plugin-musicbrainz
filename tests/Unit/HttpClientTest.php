@@ -18,6 +18,7 @@ namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
 use PHPUnit\Framework\TestCase;
 use Phlix\Plugin\MusicBrainz\HttpClient;
+use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
 use RuntimeException;
 
 /**
@@ -553,6 +554,111 @@ final class HttpClientTest extends TestCase
                 );
             }
         }
+    }
+
+    /**
+     * [S-mb-021 / phlix-musicbrainz-032] The bound arm of the same leg: once
+     * a caller names the release, the coarse shape law tightens to an
+     * identity law — only THAT release's item directory is dialable. A
+     * foreign mbid item, which the coarse law above admits, must refuse;
+     * and a malformed binding must bind nothing (the option only ever
+     * tightens, never opens or closes the fence).
+     */
+    public function testBoundArchiveOrgLegAdmitsOnlyTheRequestedReleaseItem(): void
+    {
+        $gate = new \ReflectionMethod(HttpClient::class, 'isAllowedTarget');
+        $transport = new HttpClient(5);
+
+        $bound = '0a0b0c0d-0e0f-40a1-8b2c-3d4e5f607182';
+        $foreign = 'f1409172-1d05-42d5-83ea-f703bb3beedb';
+
+        $admitted = [
+            'the bound item, apex host'
+                => 'https://archive.org/download/mbid-' . $bound . '/image.bin',
+            'the bound item, data-node subdomain'
+                => 'https://beije.us.archive.org/download/mbid-' . $bound . '/image.bin',
+            'the bound item, uppercase spelling'
+                => 'https://archive.org/download/mbid-' . strtoupper($bound) . '/image.bin',
+            'a nested file under the bound item'
+                => 'https://archive.org/download/mbid-' . $bound . '/sub/dir/x.jpg',
+        ];
+        $refused = [
+            'another release\'s item'
+                => 'https://archive.org/download/mbid-' . $foreign . '/image.bin',
+            'the bare bound item root'
+                => 'https://archive.org/download/mbid-' . $bound,
+            'outside the item tree'
+                => 'https://archive.org/details/some-book/image.bin',
+            'a prefix-superset lookalike item'
+                => 'https://archive.org/download/mbid-' . $bound . 'deadbeef/image.bin',
+        ];
+
+        foreach ([false, true] as $isHop) {
+            $posture = $isHop ? 'as a redirect hop' : 'as an initial dial';
+
+            foreach ($admitted as $url) {
+                $this->assertTrue(
+                    $gate->invoke($transport, $url, $isHop, $bound),
+                    "The bound release item is trusted {$posture}."
+                );
+            }
+
+            foreach ($refused as $label => $url) {
+                $this->assertFalse(
+                    $gate->invoke($transport, $url, $isHop, $bound),
+                    "Bound leg {$label} must stay outside the transport trust {$posture}."
+                );
+            }
+        }
+
+        // Defence-in-depth at the fence itself: a malformed MBID handed
+        // straight to isAllowedTarget() matches NOTHING — no item prefix is
+        // ever built out of junk. The option bag is read through
+        // archiveOrgBinding(), which treats a malformed value as ABSENT so a
+        // caller's typo can never silently open the fence; that degradation
+        // is pinned end-to-end in HttpClientAsyncWaitTest.
+        $this->assertFalse(
+            $gate->invoke($transport, 'https://archive.org/download/mbid-' . $bound . '/y.jpg', true, 'nope'),
+            'A malformed MBID must never build an item prefix.'
+        );
+    }
+
+    /**
+     * The one grammar law (phlix-musicbrainz-032): the item-directory
+     * predicate the transport fence composes is the same one the API's
+     * cover-art gate folds onto, and the MBID grammar is declared once —
+     * MusicBrainzApi::MBID_PATTERN IS HttpClient::MBID_PATTERN.
+     */
+    public function testItemDirectoryPredicateIsSharedAndExact(): void
+    {
+        $mbid = '0a0b0c0d-0e0f-40a1-8b2c-3d4e5f607182';
+
+        $this->assertSame(HttpClient::MBID_PATTERN, MusicBrainzApi::MBID_PATTERN);
+
+        $this->assertTrue(
+            HttpClient::pathIsArchiveOrgItemOf('/download/mbid-' . $mbid . '/image.bin', $mbid)
+        );
+        $this->assertTrue(
+            HttpClient::pathIsArchiveOrgItemOf(
+                strtolower('/download/mbid-' . strtoupper($mbid) . '/x'),
+                $mbid
+            ),
+            'The match is case-insensitive: both fences fold the path case before calling.'
+        );
+        $this->assertFalse(
+            HttpClient::pathIsArchiveOrgItemOf('/download/mbid-' . $mbid, $mbid),
+            'The bare item root is not a file under the item directory.'
+        );
+        $this->assertFalse(
+            HttpClient::pathIsArchiveOrgItemOf('/download/mbid-deadbeef/image.bin', $mbid)
+        );
+        $this->assertFalse(
+            HttpClient::pathIsArchiveOrgItemOf('/details/x', $mbid)
+        );
+        $this->assertFalse(
+            HttpClient::pathIsArchiveOrgItemOf('/download/mbid-' . $mbid . '/x', 'junk'),
+            'A malformed MBID matches nothing — no prefix is built out of junk.'
+        );
     }
 
     /**

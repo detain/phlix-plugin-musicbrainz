@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
 use PHPUnit\Framework\TestCase;
+use Phlix\Plugin\MusicBrainz\HttpClient;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
 use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
@@ -175,12 +176,49 @@ final class MusicBrainzApiJsonBudgetTest extends TestCase
 
         $this->assertCount(7, $h->client->dials);
         foreach ($h->client->dials as $dial) {
+            $expected = ['maxResponseBytes' => self::BUDGET];
+            if (str_contains($dial['url'], 'coverartarchive.org')) {
+                // [S-mb-021 / phlix-musicbrainz-032] The CAA listing is the
+                // one JSON leg whose auto-followed hops can land on
+                // archive.org, and it knows the release it asked for — so
+                // the byte budget travels WITH the release binding.
+                $expected[HttpClient::OPTION_ARCHIVE_ORG_MBID] = self::MBID;
+            }
+
             $this->assertSame(
-                ['maxResponseBytes' => self::BUDGET],
+                $expected,
                 $dial['options'],
                 'Every JSON exchange must ask the transport for the byte budget: ' . $dial['url']
             );
         }
+    }
+
+    /**
+     * [S-mb-021 / phlix-musicbrainz-032] The binding is scoped to the legs
+     * that actually know a release. A musicbrainz.org lookup carries no
+     * archive.org option (the fence's binding is read per exchange, and a
+     * release-id-carrying path is not a cover-art leg), while the Cover Art
+     * Archive listing always names the release it was asked for.
+     */
+    public function testOnlyTheCoverArtListingLegCarriesTheReleaseBinding(): void
+    {
+        $logger = $this->recordingLogger();
+        $h = $this->harness(static fn (int $n, string $url): HttpResponse => HttpResponse::fromBody('{"id":"' . self::MBID . '"}'), $logger);
+
+        $h->api->getRelease(self::MBID);
+        $h->api->getCoverArt(self::MBID);
+
+        $this->assertCount(2, $h->client->dials);
+        $this->assertArrayNotHasKey(
+            HttpClient::OPTION_ARCHIVE_ORG_MBID,
+            $h->client->dials[0]['options'],
+            'A ws/2 release lookup is not an archive.org leg.'
+        );
+        $this->assertSame(
+            self::MBID,
+            $h->client->dials[1]['options'][HttpClient::OPTION_ARCHIVE_ORG_MBID] ?? null,
+            'The listing leg binds its archive.org hops to the requested release.'
+        );
     }
 
     public function testTransportSizeAbortIsRefusedAndLoggedOnce(): void
