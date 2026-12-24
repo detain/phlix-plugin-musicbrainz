@@ -445,6 +445,57 @@ final class HttpClientKeepAliveTest extends TestCase
     }
 
     /**
+     * The memoized handle must not keep the last exchange's body alive
+     * [S-mb-025 r2, major]: the write callback captures the accumulator by
+     * reference and libcurl parks that callback on the handle until the next
+     * dial re-installs one, so without the detach-after-exec the resident
+     * process held one gigantic string per origin — uncounted by any of this
+     * file's memo accounting, in a worker that idles for hours after the
+     * drain. The pin dials a 4 MB body, drops the response, and measures what
+     * stays allocated: the memo entry itself must survive (reuse intact) while
+     * its bytes must not.
+     */
+    public function testAMultiMegabyteDialLeavesNoBodyResidentOnTheMemoEntry(): void
+    {
+        $client = self::client();
+        $memo = new \ReflectionProperty(HttpClient::class, 'blockingHandles');
+
+        gc_collect_cycles();
+        $before = memory_get_usage();
+
+        $big = $client->get(self::endpoint('/big'));
+        $this->assertSame(200, $big->status);
+        $this->assertSame(4194304, strlen((string)$big->body), 'The fixture served its 4 MB leg.');
+
+        $during = memory_get_usage();
+        $this->assertGreaterThan(
+            $before + 3 * 1024 * 1024,
+            $during,
+            'The body really was allocated in this process — the measurement below is not vacuous.'
+        );
+
+        unset($big);
+        gc_collect_cycles();
+        $after = memory_get_usage();
+        $retained = $after - $before;
+
+        $this->assertLessThan(
+            1024 * 1024,
+            $retained,
+            'After the caller dropped the response, ' . $retained . ' bytes stayed resident — '
+                . 'the memoized handle is parking the last exchange\'s body (S-mb-025 r2).'
+        );
+
+        // The detach must not cost the reuse: the entry survives and the next
+        // dial rides the SAME connection.
+        $entries = $memo->getValue($client);
+        $this->assertCount(1, $entries, 'The handle stayed memoized; only its parked bytes went.');
+        $next = $client->get(self::endpoint('/a'));
+        $this->assertSame(200, $next->status);
+        $this->assertSame('2', $next->headers['x-req'] ?? null, 'Second request on the one connection.');
+    }
+
+    /**
      * gzip is asked for on the wire [musicbrainz-042]: the fixture echoes the
      * Accept-Encoding line it received, so the advertisement is read from the
      * server rather than from the option map alone. Without CURLOPT_ENCODING

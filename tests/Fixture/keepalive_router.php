@@ -26,6 +26,8 @@
  *   - /gzip    -> when the client advertises gzip, the body is delivered
  *                 gzip-encoded with Content-Encoding: gzip (a compression the
  *                 client must decode transparently); otherwise plain.
+ *   - /big     -> a plain body of BIG_BODY_BYTES (4 MB), unbudgeted: the
+ *                 multi-megabyte exchange the memo-retention pin measures.
  *   - /truncated -> announces a Content-Length far larger than the bytes it
  *                 writes, then closes: the mid-transfer death shape.
  *
@@ -55,6 +57,9 @@ if ($listener === false) {
 $address = (string)stream_socket_get_name($listener, false);
 $port = (int)substr($address, strrpos($address, ':') + 1);
 fwrite(STDERR, "PORT {$port}\n");
+
+/** The /big leg's body size: one multi-megabyte exchange, [S-mb-025 r2]. */
+const BIG_BODY_BYTES = 4194304;
 
 /** @var array<int, array{stream: resource, buf: string, conn: int, reqs: int}> $clients */
 $clients = [];
@@ -166,6 +171,12 @@ function keepalive_reply(string $head, int $conn, int $reqs, string $plainGzipBo
         } else {
             $body = $plainGzipBody;
         }
+    } elseif ($path === '/big') {
+        // The multi-megabyte exchange: plain (never advertised as compressed,
+        // so the client's write callback sees exactly these bytes) and far
+        // past the header caps' scale, which is the shape the memo-retention
+        // pin measures [S-mb-025 r2].
+        $body = str_repeat('x', BIG_BODY_BYTES);
     }
 
     return "HTTP/1.1 200 OK\r\n"

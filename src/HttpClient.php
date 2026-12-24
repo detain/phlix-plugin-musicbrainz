@@ -1399,6 +1399,21 @@ final class HttpClient implements HttpClientInterface
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $errno = curl_errno($ch);
 
+        // [S-mb-025 r2] Detach the accumulator from the memoized handle on
+        // EVERY post-exec path, before any branch returns: the write callback
+        // installed above captures &$body by reference and libcurl keeps it on
+        // the handle until the next dial re-installs one, so without this the
+        // last exchange's body stayed resident in the worker for the life of
+        // the client — one gigantic string per origin, uncounted by the memo
+        // accounting this file governs (the hazard :402 and :1441 name for
+        // headers, now measured on the body leg). The response is built from
+        // $delivered, which copy-on-write SHARES the string with $body only
+        // until this rebinding: resetting $body to '' releases the big string
+        // as soon as the caller drops the response, and the closure still
+        // parked on the handle points at an empty slot.
+        $delivered = $body;
+        $body = '';
+
         if ($tooLarge) {
             // Our own abort left the socket mid-transfer: the connection is
             // not a known-good one to hand the next exchange.
@@ -1445,15 +1460,18 @@ final class HttpClient implements HttpClientInterface
 
         // The body is the accumulator, never curl_exec()'s return value
         // [S-mb-025]: the write callback is installed on every dial, so a
-        // completed transfer returns true here and the bytes live in $body.
-        // $completed staying anything else is a transfer that did not deliver
-        // the shape we asked for — the same refusal the old `!is_string()`
-        // guard made when RETURNTRANSFER was the unbudgeted sink.
+        // completed transfer returns true here and the bytes live in
+        // $delivered — the detached snapshot of the accumulator taken above,
+        // not $body itself, which the memoized handle's parked callback still
+        // references. $completed staying anything else is a transfer that did
+        // not deliver the shape we asked for — the same refusal the old
+        // `!is_string()` guard made when RETURNTRANSFER was the unbudgeted
+        // sink.
         if ($completed !== true || $httpCode >= 400) {
             return new HttpResponse($httpCode > 0 ? $httpCode : null, null, $responseHeaders);
         }
 
-        return new HttpResponse($httpCode, $body, $responseHeaders);
+        return new HttpResponse($httpCode, $delivered, $responseHeaders);
     }
 
     /**
@@ -1495,10 +1513,12 @@ final class HttpClient implements HttpClientInterface
      * discarded before use, never driven. A forked child inherits the PARENT's
      * socket — writing to it interleaves two processes' HTTP on one
      * connection, and the TLS session belongs to the parent's libcurl state —
-     * so the child's first dial rebuilds its own handle. The discarded entry is
-     * simply dropped: PHP 8 releases a CurlHandle when its last reference
-     * goes (the repo retired `curl_close()` as a no-op in `1fd6beb`), and the
-     * child must not close what the parent still owns anyway.
+     * so the child's first dial rebuilds its own handle. The discarded entry
+     * is dropped, and dropping the last reference IS the release: PHP 8 frees
+     * a CurlHandle when its last reference goes (the repo retired
+     * `curl_close()` as a no-op in `1fd6beb`), so the child releases ONLY its
+     * own reference — the parent's descriptor is a dup of the same open file
+     * description and keeps the parent's connection alive regardless.
      */
     private function memoBlockingHandle(string $origin): ?\CurlHandle
     {
