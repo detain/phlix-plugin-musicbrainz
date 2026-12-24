@@ -22,18 +22,26 @@ namespace Phlix\Plugin\MusicBrainz;
  * 429 learned by one worker left the others bursting anyway. This ledger
  * makes both signals cross-process through one small state file:
  *
- *  - Shared token bucket: {@see self::reserveSlotMs()} is an atomic
- *    read-modify-write under LOCK_EX. With N processes contending, each
- *    awarded slot lands one delay after the previous one ACROSS all of
- *    them, so the aggregate rate is capped at the configured rate rather
- *    than multiplied by the worker count. (The bucket was chosen over a
- *    single-drainer flock election deliberately: the enrichment queue is
- *    per-process in-memory work, so an election would strand every
- *    non-elected worker's backlog — capping the shared request rate is
- *    what actually protects the IP.)
+ *  - Shared per-host token buckets: {@see self::reserveSlotMs()} is an
+ *    atomic read-modify-write under LOCK_EX, and the next-slot stamp it
+ *    advances is keyed by the host actually dialled [S-mb-009 /
+ *    musicbrainz-009] — the MusicBrainz, Cover Art Archive and
+ *    archive.org legs each pay from their own budget, so a multi-hop
+ *    artwork walk never starves the API's pacing. With N processes
+ *    contending, each awarded slot of one host's bucket lands one delay
+ *    after the previous one ACROSS all of them, so the aggregate rate is
+ *    capped at the configured rate per host rather than multiplied by
+ *    the worker count. (The bucket was chosen over a single-drainer
+ *    flock election deliberately: the enrichment queue is per-process
+ *    in-memory work, so an election would strand every non-elected
+ *    worker's backlog — capping the shared request rate is what actually
+ *    protects the IP.)
  *  - Shared backoff: {@see self::noteRateLimitedMs()} widens one park
  *    window that every reader honours before its next slot, and
- *    {@see self::noteSuccess()} clears it.
+ *    {@see self::noteSuccess()} clears it. Unlike the buckets this
+ *    window is deliberately NOT keyed by host: a 429/503 is a signal
+ *    against the client's IP, and a throttle learned from any service
+ *    host parks every further dial — the conservative direction.
  *
  * Timestamps are monotonic milliseconds as handed in by the caller's clock.
  * The production clock is hrtime-based (CLOCK_MONOTONIC), which is
@@ -53,7 +61,8 @@ namespace Phlix\Plugin\MusicBrainz;
  * @package Phlix\Plugin\MusicBrainz
  * @since 0.4.0
  *
- * @phpstan-type State array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int}
+ * @phpstan-type Bucket array{nextSlotMs: int}
+ * @phpstan-type State array{buckets: array<array-key, mixed>, backoffUntilMs: int|null, backoffLevel: int}
  */
 final class SharedRateLedger
 {
@@ -75,6 +84,17 @@ final class SharedRateLedger
     public const STALE_HORIZON_MS = 120000;
 
     /**
+     * Bucket key for a reservation whose host could not be named
+     * [S-mb-009 / musicbrainz-009]. A dial target that fails the host
+     * read (an unparseable URL — the transport refuses those before any
+     * byte leaves, so this is belt-only) shares the pacing bucket of the
+     * primary API service rather than minting a throwaway key: the
+     * conservative direction is "pay where the traffic already costs",
+     * never "pace for free".
+     */
+    public const HOST_KEY_FALLBACK = 'musicbrainz.org';
+
+    /**
      * @param string $statePath Absolute path of the shared state file. The
      *                          parent directory must exist and be writable;
      *                          the file itself is created lazily on the
@@ -93,12 +113,21 @@ final class SharedRateLedger
     }
 
     /**
-     * Reserve the next pacing slot across every process sharing this file.
+     * Reserve the next pacing slot for ONE host across every process
+     * sharing this file.
+     *
+     * [S-mb-009 / musicbrainz-009] The bucket is keyed by $hostKey (the
+     * lowercase dial target of the exchange being paced — musicbrainz.org,
+     * coverartarchive.org, archive.org, …), so a multi-hop artwork walk
+     * spends the budget of the host it is actually dialling instead of
+     * musicbrainz.org's. The park window and escalation level stay
+     * host-wide: a 429/503 is a signal against the client's IP.
      *
      * The reservation IS the shared token bucket: the awarded slot is
-     * max(now, stored next-slot, stored park window) and the stored stamp
-     * advances to slot + delayMs — all inside one LOCK_EX critical section,
-     * so contending actors stack one delay apart instead of co-firing.
+     * max(now, this host's stored next-slot, stored park window) and the
+     * stored stamp advances to slot + delayMs — all inside one LOCK_EX
+     * critical section, so contending actors stack one delay apart instead
+     * of co-firing.
      *
      * A refusal (the window lies further out than $maxWaitMs) consumes
      * nothing by default: the state is not written, mirroring the
@@ -109,11 +138,14 @@ final class SharedRateLedger
      * consumed a request, so the refusal bills its slot in the same
      * transaction instead — see the parameter docs.
      *
-     * @param int  $delayMs     Spacing one reserved slot bills onto the next.
-     * @param int  $nowMs       Monotonic millisecond stamp of the caller.
-     * @param int  $maxWaitMs   Largest park the caller may honour; beyond it
+     * @param int    $delayMs   Spacing one reserved slot bills onto the next.
+     * @param int    $nowMs     Monotonic millisecond stamp of the caller.
+     * @param int    $maxWaitMs Largest park the caller may honour; beyond it
      *                          the reservation is refused.
-     * @param bool $billRefusal Set when the caller will HONOUR a refusal by
+     * @param string $hostKey   Lowercase host whose bucket pays for this
+     *                          exchange [S-mb-009]; '' selects
+     *                          {@see self::HOST_KEY_FALLBACK}.
+     * @param bool   $billRefusal Set when the caller will HONOUR a refusal by
      *                          parking until the window edge and dialing
      *                          there. The dial is then a consumed request,
      *                          so the refusal bills its slot inside this
@@ -135,12 +167,22 @@ final class SharedRateLedger
      *         'unavailable' — the state file could not be transacted, the
      *                       caller must degrade to per-process pacing.
      */
-    public function reserveSlotMs(int $delayMs, int $nowMs, int $maxWaitMs, bool $billRefusal = false): array
-    {
+    public function reserveSlotMs(
+        int $delayMs,
+        int $nowMs,
+        int $maxWaitMs,
+        bool $billRefusal = false,
+        string $hostKey = ''
+    ): array {
+        $bucketKey = $hostKey === '' ? self::HOST_KEY_FALLBACK : $hostKey;
+
         /** @var array{status: 'reserved'|'refused', waitMs: int}|null $outcome */
         $outcome = $this->transact(
-            static function (array $state) use ($delayMs, $nowMs, $maxWaitMs, $billRefusal): array {
-                $nextSlotMs = self::freshOr($state['nextSlotMs'], $nowMs) ?? $nowMs;
+            static function (array $state) use ($delayMs, $nowMs, $maxWaitMs, $billRefusal, $bucketKey): array {
+                // Horizon-clamp every bucket against the CALLER's clock
+                // before reading it (the single-stamp law, per host now).
+                $buckets = self::freshBuckets($state['buckets'], $nowMs);
+                $nextSlotMs = $buckets[$bucketKey]['nextSlotMs'] ?? $nowMs;
                 $windowMs = self::freshOr($state['backoffUntilMs'], $nowMs);
 
                 $slot = max($nowMs, $nextSlotMs);
@@ -159,7 +201,8 @@ final class SharedRateLedger
                     // exactly like an award — bill it before returning, or
                     // every actor parked behind one window wakes at the same
                     // instant and co-fires unbilled.
-                    $state['nextSlotMs'] = $slot + $delayMs;
+                    $buckets[$bucketKey] = ['nextSlotMs' => $slot + $delayMs];
+                    $state['buckets'] = $buckets;
                     $state['backoffUntilMs'] = $windowMs;
 
                     return [$state, ['status' => 'refused', 'waitMs' => $waitMs]];
@@ -168,7 +211,8 @@ final class SharedRateLedger
                 // Persist the clamped bucket state alongside the award, so a
                 // stale stamp self-heals on the first touch instead of being
                 // re-dropped on every read.
-                $state['nextSlotMs'] = $slot + $delayMs;
+                $buckets[$bucketKey] = ['nextSlotMs' => $slot + $delayMs];
+                $state['buckets'] = $buckets;
                 $state['backoffUntilMs'] = $windowMs;
 
                 return [$state, ['status' => 'reserved', 'waitMs' => $waitMs]];
@@ -208,7 +252,12 @@ final class SharedRateLedger
         /** @var bool|null $ok */
         $ok = $this->transact(
             static function (array $state) use ($parkMs, $levelCap, $nowMs): array {
-                $state['nextSlotMs'] = self::freshOr($state['nextSlotMs'], $nowMs) ?? $nowMs;
+                // The window is host-wide (an IP-level signal), but the
+                // write still normalises every per-host bucket stamp the
+                // decode handed back, exactly as the old single-bucket
+                // line did — absent buckets stay absent, present ones are
+                // clamped to the self-heal horizon.
+                $state['buckets'] = self::freshBuckets($state['buckets'], $nowMs);
                 $windowMs = self::freshOr($state['backoffUntilMs'], $nowMs);
                 $state['backoffLevel'] = min($state['backoffLevel'] + 1, $levelCap);
                 $untilMs = $nowMs + $parkMs;
@@ -254,11 +303,11 @@ final class SharedRateLedger
      *
      * @internal — tests only; no production consumer may bind on it.
      *
-     * @return array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int}|null
+     * @return State|null
      */
     public function stateForTesting(): ?array
     {
-        /** @var array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int}|null $state */
+        /** @var State|null $state */
         $state = $this->transact(
             static fn (array $state): array => [null, $state]
         );
@@ -339,16 +388,75 @@ final class SharedRateLedger
     }
 
     /**
+     * Normalise the per-host bucket map [S-mb-009], run inside every
+     * mutating transaction against the CALLER's clock — the same law the
+     * single pre-009 stamp honoured: a non-canonical key (garbage from a
+     * foreign writer), a malformed bucket row, or a stamp past the
+     * self-heal horizon is dropped — absent is the honest empty bucket.
+     * Surviving rows are rewritten in canonical shape so the transaction's
+     * write-back persists the clamp (a stale stamp self-heals on the first
+     * touch instead of being re-dropped on every read).
+     *
+     * @param array<array-key, mixed> $buckets
+     *
+     * @return array<string, Bucket>
+     */
+    private static function freshBuckets(array $buckets, int $nowMs): array
+    {
+        $clean = [];
+        foreach ($buckets as $key => $bucket) {
+            if (!is_string($key) || !self::isBucketKey($key) || !is_array($bucket)) {
+                continue;
+            }
+
+            $stamp = $bucket['nextSlotMs'] ?? null;
+            if (!is_int($stamp)) {
+                continue;
+            }
+
+            $fresh = self::freshOr($stamp, $nowMs);
+            if ($fresh === null) {
+                continue;
+            }
+
+            $clean[$key] = ['nextSlotMs' => $fresh];
+        }
+
+        return $clean;
+    }
+
+    /**
+     * Bucket-key grammar: the lowercase dial host, optionally with its
+     * port. Sourced from parse_url on a pinned-https URL, so it is always
+     * canonical; this gate only keeps FOREIGN file bytes from minting
+     * junk keys.
+     */
+    private static function isBucketKey(string $key): bool
+    {
+        return preg_match('/\A[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?::[0-9]{1,5})?\z/', $key) === 1;
+    }
+
+    /**
      * Decode the state file, treating absent, unreadable, foreign or
      * half-written bytes as the empty state (self-heal on next write).
      *
+     * [S-mb-009] The next-slot stamp became a per-host bucket map; a file
+     * still carrying the pre-009 single-stamp shape decodes to the empty
+     * state (the `buckets` key is absent, so the shape gate refuses it),
+     * and the first reservation rewrites it in the new shape — one lost
+     * pacing stamp on a plugin upgrade, never a wedge. Bucket ROWS are
+     * not policed here: like the park window's stamp, they are horizon-
+     * clamped against the caller's clock inside each transaction (see
+     * {@see self::freshBuckets()}), so the decode never consults a clock
+     * the caller does not own.
+     *
      * @param resource $handle
      *
-     * @return array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int}
+     * @return State
      */
     private static function decodeState($handle): array
     {
-        $empty = ['nextSlotMs' => 0, 'backoffUntilMs' => null, 'backoffLevel' => 0];
+        $empty = ['buckets' => [], 'backoffUntilMs' => null, 'backoffLevel' => 0];
 
         rewind($handle);
         $raw = stream_get_contents($handle);
@@ -361,11 +469,11 @@ final class SharedRateLedger
             return $empty;
         }
 
-        $nextSlotMs = $decoded['nextSlotMs'] ?? null;
+        $buckets = $decoded['buckets'] ?? null;
         $backoffLevel = $decoded['backoffLevel'] ?? null;
         $backoffUntilMs = $decoded['backoffUntilMs'] ?? null;
         if (
-            !is_int($nextSlotMs)
+            !is_array($buckets)
             || !is_int($backoffLevel)
             || ($backoffUntilMs !== null && !is_int($backoffUntilMs))
         ) {
@@ -373,7 +481,7 @@ final class SharedRateLedger
         }
 
         return [
-            'nextSlotMs' => $nextSlotMs,
+            'buckets' => $buckets,
             'backoffUntilMs' => $backoffUntilMs,
             'backoffLevel' => $backoffLevel,
         ];
@@ -383,7 +491,7 @@ final class SharedRateLedger
      * Rewrite the whole state under the held lock.
      *
      * @param resource $handle
-     * @param array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int} $state
+     * @param State $state
      */
     private static function writeState($handle, array $state): bool
     {

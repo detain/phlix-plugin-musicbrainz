@@ -15,6 +15,7 @@ declare(strict_types=1);
 
 namespace Phlix\Tests\Unit\Plugin\MusicBrainz;
 
+use Phlix\Plugin\MusicBrainz\HttpClient;
 use Phlix\Plugin\MusicBrainz\HttpClientInterface;
 use Phlix\Plugin\MusicBrainz\HttpResponse;
 use Phlix\Plugin\MusicBrainz\MusicBrainzApi;
@@ -115,6 +116,38 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         return static fn (int $n): HttpResponse => HttpResponse::fromBody('{"artists":[]}');
     }
 
+    /**
+     * [S-mb-009] The next-slot stamp of ONE host's shared bucket, read
+     * through the state snapshot.
+     */
+    private static function bucketMs(SharedRateLedger $ledger, string $host): int
+    {
+        $state = $ledger->stateForTesting();
+
+        return $state['buckets'][$host]['nextSlotMs'] ?? 0;
+    }
+
+    /**
+     * Seed the state file in the per-host bucket shape (the S-mb-009
+     * successor of the old single-stamp seeding these pins used).
+     */
+    private function seedBuckets(
+        SharedRateLedger $ledger,
+        string $host,
+        int $nextSlotMs,
+        int $backoffUntilMs,
+        int $backoffLevel
+    ): void {
+        file_put_contents(
+            $ledger->statePath(),
+            (string) json_encode([
+                'buckets' => [$host => ['nextSlotMs' => $nextSlotMs]],
+                'backoffUntilMs' => $backoffUntilMs,
+                'backoffLevel' => $backoffLevel,
+            ])
+        );
+    }
+
     // ---------------------------------------------------------------------
     // Acceptance arm 1: with N processes contending, the shared bucket caps
     // the aggregate to the configured rate.
@@ -128,18 +161,18 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
 
         $actorA->searchArtists('one');
         self::assertSame([], $this->slept, 'The first award cannot wait on itself.');
-        self::assertSame(1001000, $ledger->stateForTesting()['nextSlotMs']);
+        self::assertSame(1001000, self::bucketMs($ledger, 'musicbrainz.org'));
 
         // B must stack one full delay behind A's award — across actors.
         $actorB->searchArtists('two');
         self::assertSame([1000], $this->slept, 'Second actor pays the shared slot spacing.');
-        self::assertSame(1002000, $ledger->stateForTesting()['nextSlotMs']);
+        self::assertSame(1002000, self::bucketMs($ledger, 'musicbrainz.org'));
 
         // A's next request stacks behind B's, not behind its own last one.
         $actorA->searchArtists('three');
         self::assertSame([1000, 1000], $this->slept);
         self::assertCount(3, $this->dialed, 'Every actor still gets its exchange — capped, not starved.');
-        self::assertSame(1003000, $ledger->stateForTesting()['nextSlotMs']);
+        self::assertSame(1003000, self::bucketMs($ledger, 'musicbrainz.org'));
     }
 
     public function testLedgerlessActorKeepsThePerProcessBucket(): void
@@ -232,7 +265,7 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         self::assertSame(5000, $refused['waitMs']);
         self::assertSame(
             1001000,
-            $ledger->stateForTesting()['nextSlotMs'],
+            self::bucketMs($ledger, 'musicbrainz.org'),
             'A refusal defers rather than burns a slot (phlix-musicbrainz-003 law).'
         );
 
@@ -250,14 +283,7 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         // further parked actor is pushed one delay later instead of
         // co-firing with the first at the edge.
         $ledger = $this->ledger();
-        file_put_contents(
-            $this->scratchDir . '/rate.json',
-            (string) json_encode([
-                'nextSlotMs' => 1001000,
-                'backoffUntilMs' => 1005000,
-                'backoffLevel' => 1,
-            ])
-        );
+        self::seedBuckets($ledger, 'musicbrainz.org', 1001000, 1005000, 1);
 
         // Three workers ask at the SAME wall instant, each able to honour a
         // 4000 ms park (maxWait covers it only via the bill arm: the window
@@ -265,7 +291,7 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         $a = $ledger->reserveSlotMs(1000, 1001000, 1000, true);
         self::assertSame('refused', $a['status']);
         self::assertSame(4000, $a['waitMs']);
-        self::assertSame(1006000, $ledger->stateForTesting()['nextSlotMs'], 'A\'s park-then-dial owns the slot at the edge.');
+        self::assertSame(1006000, self::bucketMs($ledger, 'musicbrainz.org'), 'A\'s park-then-dial owns the slot at the edge.');
 
         $b = $ledger->reserveSlotMs(1000, 1001000, 1000, true);
         self::assertSame('refused', $b['status']);
@@ -305,14 +331,7 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         // honoured refusal bills, so the sleeps differ and the aggregate
         // stays one slot per delay.
         $ledger = $this->ledger();
-        file_put_contents(
-            $this->scratchDir . '/rate.json',
-            (string) json_encode([
-                'nextSlotMs' => 1001000,
-                'backoffUntilMs' => 1005000,
-                'backoffLevel' => 1,
-            ])
-        );
+        self::seedBuckets($ledger, 'musicbrainz.org', 1001000, 1005000, 1);
         // Both actors reserve at the window's earliest legal instant.
         $this->now = 1001000;
 
@@ -326,7 +345,7 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         self::assertCount(2, $this->dialed, 'Both actors still exchange — capped, not starved.');
         self::assertGreaterThanOrEqual(
             1007000,
-            $ledger->stateForTesting()['nextSlotMs'],
+            self::bucketMs($ledger, 'musicbrainz.org'),
             'Both dialled slots are billed into the shared bucket.'
         );
     }
@@ -347,6 +366,139 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         $actorB->searchArtists('b');
 
         self::assertSame([2000, 3000], array_slice($this->slept, -2), 'Statics stack: each honoured park bills its slot.');
+    }
+
+    // ---------------------------------------------------------------------
+    // S-mb-009 / musicbrainz-009: the slot ledger is keyed by host, so an
+    // interleaved mb.org + CAA walk never starves either leg.
+    // ---------------------------------------------------------------------
+
+    public function testInterleavedMbAndCaaLegsDoNotStarveEachOtherLedgerless(): void
+    {
+        // Per-process statics: the musicbrainz.org pacing must not be
+        // charged for the cover-art legs (and vice versa). On the old
+        // single shared bucket this same walk paid TWO parks (the listing
+        // and the image each stacked behind the previous dial); with
+        // per-host buckets only the image leg waits, one delay on CAA's
+        // own budget, and the API's stamp is untouched by the walk.
+        $mbid = 'f1409172-1d05-42d5-83ea-f703bb3beedb';
+        $listing = 'https://coverartarchive.org/release/' . $mbid;
+        $image = $listing . '/image.bin';
+
+        $actor = $this->coverWalkActor(null, $listing, $image);
+
+        $actor->searchArtists('one');
+        self::assertSame(base64_encode('PNG'), $actor->getFrontCover($mbid), 'The walk still delivers the art.');
+
+        self::assertSame(
+            [1000],
+            $this->slept,
+            'One park total: the CAA image hop pays CAA spacing; the mb.org leg never waits on the walk and the walk never waits on mb.org.'
+        );
+
+        $slots = MusicBrainzApi::processStateForTesting()['nextSlotHrMsByHost'];
+        self::assertSame(1001000, $slots['musicbrainz.org'], 'The API host billed only its own dial.');
+        self::assertSame(1002000, $slots['coverartarchive.org'], 'Both cover legs billed the CAA host bucket.');
+        self::assertArrayNotHasKey('archive.org', $slots, 'A host never dialed never bills.');
+    }
+
+    public function testSharedLedgerKeepsPerHostBucketsIndependent(): void
+    {
+        // The shared file carries the same law across processes: CAA
+        // reservations never wait on musicbrainz.org's stamp.
+        $mbid = 'f1409172-1d05-42d5-83ea-f703bb3beedb';
+        $listing = 'https://coverartarchive.org/release/' . $mbid;
+        $image = $listing . '/image.bin';
+
+        $ledger = $this->ledger();
+        $actor = $this->coverWalkActor($ledger, $listing, $image);
+
+        $actor->searchArtists('one');
+        self::assertSame(base64_encode('PNG'), $actor->getFrontCover($mbid));
+
+        self::assertSame(
+            [1000],
+            $this->slept,
+            'Two hosts, two shared buckets: the API dial and the CAA listing co-start at zero wait; only the second CAA hop stacks.'
+        );
+
+        $state = $ledger->stateForTesting();
+        self::assertSame(1001000, $state['buckets']['musicbrainz.org']['nextSlotMs']);
+        self::assertSame(1002000, $state['buckets']['coverartarchive.org']['nextSlotMs']);
+    }
+
+    /**
+     * An actor whose transport scripts the acceptance walk: one
+     * musicbrainz.org search dial, then the cover-art chain (CAA listing
+     * -> CAA image), paced through the shared fake clock + advancing
+     * sleeper like every other actor here.
+     */
+    private function coverWalkActor(?SharedRateLedger $ledger, string $listing, string $image): MusicBrainzApi
+    {
+        $test = $this;
+        $client = new class ($listing, $image) implements HttpClientInterface {
+            public function __construct(private string $listing, private string $image)
+            {
+            }
+
+            public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
+            {
+                if ($url === $this->listing) {
+                    return HttpResponse::fromBody((string) json_encode([
+                        'images' => [['front' => true, 'image' => $this->image]],
+                    ]));
+                }
+
+                if ($url === $this->image) {
+                    return HttpResponse::fromBody('PNG');
+                }
+
+                return HttpResponse::fromBody('{"artists":[]}');
+            }
+        };
+
+        return new MusicBrainzApi(
+            $client,
+            self::VALID_UA,
+            1000,
+            null,
+            function (int $ms) use ($test): void {
+                $test->slept[] = $ms;
+                $test->now += $ms;
+            },
+            static fn (): int => $test->now,
+            $ledger
+        );
+    }
+
+    public function testPerHostWordingIsLiterallyTrueAtThePacingSites(): void
+    {
+        // [S-mb-009 / musicbrainz-009] The consts and the pacing docblock
+        // claimed "per host" while the ledgers were process-wide single
+        // buckets. The law now matches the wording — pinned where the
+        // claim lives.
+        $permits = (new \ReflectionClass(MusicBrainzApi::class))
+            ->getReflectionConstant('MAX_CONCURRENT_PER_HOST');
+        self::assertIsObject($permits);
+        $doc = (string) $permits->getDocComment();
+        self::assertStringContainsString('keyed by the dialled host', $doc);
+
+        $limiterProp = (new \ReflectionClass(MusicBrainzApi::class))->getProperty('limiterChannels');
+        self::assertTrue($limiterProp->isStatic(), 'The limiter map stays process-wide.');
+        $limiterDoc = (string) $limiterProp->getDocComment();
+        self::assertStringContainsString('one channel per dialled host', $limiterDoc);
+
+        $apiDoc = (string) (new \ReflectionClass(MusicBrainzApi::class))->getDocComment();
+        self::assertStringContainsString('keyed by host', $apiDoc);
+
+        $paceDoc = (string) (new \ReflectionMethod(MusicBrainzApi::class, 'applyRateLimiting'))->getDocComment();
+        self::assertStringContainsString('keyed by host', $paceDoc);
+
+        $walkDoc = (string) (new \ReflectionMethod(HttpClient::class, 'get'))->getDocComment();
+        self::assertStringContainsString('Pacing law for this walk', $walkDoc, 'musicbrainz-028: the JSON walk law is stated at its call site.');
+
+        $imageDoc = (string) (new \ReflectionMethod(MusicBrainzApi::class, 'fetchImage'))->getDocComment();
+        self::assertStringContainsString('Pacing law', $imageDoc, 'musicbrainz-028: the image walk law is stated at its call site.');
     }
 
     // ---------------------------------------------------------------------
@@ -417,23 +569,27 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         $ledger = $this->ledger();
         file_put_contents($this->scratchDir . '/rate.json', 'not-json{{{');
         self::assertSame(
-            ['nextSlotMs' => 0, 'backoffUntilMs' => null, 'backoffLevel' => 0],
+            ['buckets' => [], 'backoffUntilMs' => null, 'backoffLevel' => 0],
             $ledger->stateForTesting()
         );
         self::assertSame('reserved', $ledger->reserveSlotMs(1000, 1000000, 1000)['status']);
-        self::assertSame(1001000, $ledger->stateForTesting()['nextSlotMs'], 'self-healed on write');
+        self::assertSame(1001000, self::bucketMs($ledger, 'musicbrainz.org'), 'self-healed on write');
     }
 
     public function testPreBootFarFutureStampIsDroppedNotHonoured(): void
     {
         // hrtime resets on reboot: a stored stamp can never legitimately
         // lie beyond the 120s self-heal horizon. Honouring it would park
-        // the whole machine forever.
+        // the whole machine forever. [S-mb-009] Stamps live in per-host
+        // buckets now — the horizon law applies to each one.
         $ledger = $this->ledger();
         file_put_contents(
             $this->scratchDir . '/rate.json',
             (string) json_encode([
-                'nextSlotMs' => 1000000 + SharedRateLedger::STALE_HORIZON_MS + 1,
+                'buckets' => [
+                    'musicbrainz.org' => ['nextSlotMs' => 1000000 + SharedRateLedger::STALE_HORIZON_MS + 1],
+                    'coverartarchive.org' => ['nextSlotMs' => 1000000 + SharedRateLedger::STALE_HORIZON_MS + 1],
+                ],
                 'backoffUntilMs' => 1000000 + SharedRateLedger::STALE_HORIZON_MS + 5000,
                 'backoffLevel' => 3,
             ])
@@ -443,7 +599,10 @@ final class MusicBrainzCrossProcessRateLedgerTest extends TestCase
         self::assertSame('reserved', $outcome['status']);
         self::assertSame(0, $outcome['waitMs'], 'stale bucket + stale window both ignored');
         $state = $ledger->stateForTesting();
-        self::assertSame(1001000, $state['nextSlotMs'], 'stale stamp rewritten as fresh state');
+        self::assertSame(1001000, self::bucketMs($ledger, 'musicbrainz.org'), 'stale stamp rewritten as fresh state');
+        // The untouched host's stale bucket is dropped from the write-back
+        // too — a far-future stamp must never survive a transaction.
+        self::assertArrayNotHasKey('coverartarchive.org', $state['buckets'], 'stale foreign bucket dropped on write-back');
         self::assertNull($state['backoffUntilMs']);
     }
 

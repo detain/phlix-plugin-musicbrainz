@@ -1335,7 +1335,7 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertSame(1, $client->dialed, 'The opening exchange dials normally.');
         $state = MusicBrainzApi::processStateForTesting();
         $this->assertSame(100000 + 1000, $state['backoffUntilHrMs'], 'Retry-After 1s opened the window on the seam clock.');
-        $this->assertSame(100000, $state['nextSlotHrMs'], 'Delay 0 leaves the reservation at the dial slot.');
+        $this->assertSame(100000, $state['nextSlotHrMsByHost']['musicbrainz.org'], 'Delay 0 leaves the reservation at the dial slot.');
 
         $start = hrtime(true);
         $result = $api->searchArtists('x');
@@ -1350,7 +1350,7 @@ final class MusicBrainzApiTest extends TestCase
         );
         $this->assertSame(
             100000,
-            MusicBrainzApi::processStateForTesting()['nextSlotHrMs'],
+            MusicBrainzApi::processStateForTesting()['nextSlotHrMsByHost']['musicbrainz.org'],
             'A refused exchange must not consume a pacing reservation — it defers.'
         );
 
@@ -1374,7 +1374,7 @@ final class MusicBrainzApiTest extends TestCase
         $this->assertSame(2, $client->dialed);
         $this->assertNotSame(
             100000,
-            MusicBrainzApi::processStateForTesting()['nextSlotHrMs'],
+            MusicBrainzApi::processStateForTesting()['nextSlotHrMsByHost']['musicbrainz.org'],
             'The exchange that actually ran advanced the reservation.'
         );
     }

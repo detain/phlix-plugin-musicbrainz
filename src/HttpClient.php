@@ -228,6 +228,21 @@ final class HttpClient implements HttpClientInterface
 
     /**
      * {@inheritdoc}
+     *
+     * Pacing law for this walk [S-mb-009 / musicbrainz-028]: the caller
+     * (MusicBrainzApi::requestWithLimiting) has already reserved the ONE
+     * slot this request pays for, against the host of the INITIAL target;
+     * the redirect hops below are exchanges of that single request, not
+     * separately paced ones. That is the stated, accepted shape: the
+     * MusicBrainz ws/2 JSON paths do not redirect in practice (the finding
+     * measured the live service), so the walk's extra dials are a
+     * theoretical exposure, while the cover-art walk that DOES chain
+     * hosts in production (CAA → archive.org) is paced hop-by-hop in the
+     * API layer — see MusicBrainzApi::fetchImage(). A hop that lands on a
+     * different host therefore borrows the initial host's slot; the law is
+     * stated at both call sites, and the per-host ledgers
+     * (SharedRateLedger::reserveSlotMs + MusicBrainzApi's statics) key
+     * every reservation by the dialed host.
      */
     public function get(string $url, array $headers = [], array $query = [], array $options = []): HttpResponse
     {

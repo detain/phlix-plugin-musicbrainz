@@ -22,19 +22,28 @@ use Psr\Log\NullLogger;
  *
  * SV-4.5: Static per-host concurrency limiting via Swoole Channel semaphore.
  * When running in a Workerman/Swoole coroutine context, concurrent requests
- * to MusicBrainz are bounded to prevent overwhelming the server. Falls back to
- * per-instance rate limiting in non-coroutine contexts (CLI, testing).
+ * to each service host are bounded to prevent overwhelming the server — the
+ * limiter map is keyed by the dialled host [S-mb-009], so a cover-art walk
+ * never parks the API's exchanges behind CAA/archive.org permits. Falls back
+ * to per-instance rate limiting in non-coroutine contexts (CLI, testing).
  *
  * Multi-process law (M-MUSICBRAINZ-10, enforced by S-mb-002): MusicBrainz's
  * ~1 req/s etiquette is per IP, and a resident server runs several worker
  * processes. The shipped plugin therefore wires every API with a
  * {@see SharedRateLedger} — one flock-guarded state file per machine
  * through which every process reserves its pacing slots and honours one
- * rate-limit park window. With N workers contending, the shared token
- * bucket caps the AGGREGATE to the configured rate (each awarded slot
- * lands one delay after the previous one across all processes), and a
- * 429/503 backoff learned by one worker is observed by the rest — the
- * window and the escalation level live in the file, not in one process.
+ * rate-limit park window. The slot ledger is keyed by host [S-mb-009 /
+ * musicbrainz-009]: musicbrainz.org, coverartarchive.org and archive.org
+ * each bill their own bucket, so a multi-hop artwork walk spends the
+ * budget of the host it is dialling instead of the API's, and interleaved
+ * legs never starve each other. (The park window a 429 opens stays
+ * host-wide on purpose: the throttle is a signal against the client's IP,
+ * so it holds every further dial whatever host it names.) With N workers
+ * contending, the shared per-host token bucket caps the AGGREGATE to the
+ * configured rate (each awarded slot of one host lands one delay after
+ * the previous one across all processes), and a 429/503 backoff learned
+ * by one worker is observed by the rest — the window and the escalation
+ * level live in the file, not in one process.
  * The settings layer additionally bounds the API pacing delay between
  * MusicBrainzSettings::MIN_RATE_LIMIT_DELAY_MS (1000 ms — a misconfigured
  * `rate_limit_delay` cannot burst through the client's own layer) and
@@ -112,7 +121,13 @@ final class MusicBrainzApi
     public const MBID_PATTERN =
         '#^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$#i';
 
-    /** @var int Maximum concurrent requests per host (bounded limiter) */
+    /**
+     * @var int Maximum concurrent requests per host (bounded limiter).
+     *      [S-mb-009] The limiter map is keyed by the dialled host, so
+     *      this cap is genuinely per host: a cover-art walk through
+     *      coverartarchive.org and archive.org holds permits from those
+     *      hosts' channels and never consumes musicbrainz.org's.
+     */
     private const MAX_CONCURRENT_PER_HOST = 2;
 
     /** @var int Cap on exponential backoff escalation (delay * 2^6 = 64x) */
@@ -247,9 +262,15 @@ final class MusicBrainzApi
 
     /**
      * Process-wide monotonic millisecond stamp of the next pacing slot to
-     * award (MBS-1): reserved atomically before any sleep yields.
+     * award, keyed by dialled host (MBS-1, per-host law [S-mb-009 /
+     * musicbrainz-009]: the map's keys are the lowercase hosts actually
+     * dialed, so a CAA/archive.org leg never bills — or waits on —
+     * musicbrainz.org's bucket). Reserved atomically before any sleep
+     * yields.
+     *
+     * @var array<string, int>
      */
-    private static ?int $nextSlotHrMs = null;
+    private static array $nextSlotHrMsByHost = [];
 
     /**
      * Process-wide rate-limit backoff (M-MUSICBRAINZ-08): shared across
@@ -309,13 +330,15 @@ final class MusicBrainzApi
     private static int $resultMemoBytes = 0;
 
     /**
-     * Static per-host request limiter using Swoole Channel semaphore.
-     * Prevents overwhelming MusicBrainz with concurrent requests.
-     * Uses static to share across all instances in the process.
+     * Static per-host request limiters using Swoole Channel semaphores,
+     * one channel per dialled host [S-mb-009 / musicbrainz-009]. Prevents
+     * overwhelming each service with concurrent requests, and keeps a
+     * cover-art walk's permits off the API's budget. Uses static to share
+     * across all instances in the process.
      *
-     * @var \Swoole\Coroutine\Channel|null
+     * @var array<string, \Swoole\Coroutine\Channel>
      */
-    private static ?\Swoole\Coroutine\Channel $limiterChannel = null;
+    private static array $limiterChannels = [];
 
     /**
      * @param string $userAgent Public boundary (M-MUSICBRAINZ-037): raw values
@@ -475,7 +498,7 @@ final class MusicBrainzApi
     {
         self::$backoffLevel = 0;
         self::$backoffUntilHrMs = null;
-        self::$nextSlotHrMs = null;
+        self::$nextSlotHrMsByHost = [];
         self::$etagStore = [];
         self::$etagStoreBytes = 0;
         self::$negativeCache = [];
@@ -497,23 +520,25 @@ final class MusicBrainzApi
      *     etagStoreBytes: int,
      *     resultMemo: array<string, array{value: array<array-key, mixed>, bytes: int, expiresAtHrMs: int}>,
      *     resultMemoBytes: int,
-     *     nextSlotHrMs: int|null,
+     *     nextSlotHrMsByHost: array<string, int>,
      *     backoffUntilHrMs: int|null,
      *     backoffLevel: int,
-     *     limiterFreeTokens: int|null,
+     *     limiterFreeTokensByHost: array<string, int>,
      *     sharedLedgerPath: string|null
      * }
      */
     public static function processStateForTesting(): array
     {
-        $channel = self::$limiterChannel;
-        $freeTokens = null;
-        if ($channel !== null) {
+        // [S-mb-009] Pacing/limiter state is keyed by dialled host, so the
+        // snapshot exposes both maps per host — a pin that wants the
+        // musicbrainz.org bucket indexes it by name.
+        $freeTokens = [];
+        foreach (self::$limiterChannels as $hostKey => $channel) {
             // The native Swoole stub declares stats() untyped; parse the shape
             // at the boundary instead of casting mixed.
             $stats = $channel->stats();
             if (is_array($stats) && isset($stats['queue_num']) && is_int($stats['queue_num'])) {
-                $freeTokens = $stats['queue_num'];
+                $freeTokens[$hostKey] = $stats['queue_num'];
             }
         }
 
@@ -524,10 +549,10 @@ final class MusicBrainzApi
             'etagStoreBytes' => self::$etagStoreBytes,
             'resultMemo' => self::$resultMemo,
             'resultMemoBytes' => self::$resultMemoBytes,
-            'nextSlotHrMs' => self::$nextSlotHrMs,
+            'nextSlotHrMsByHost' => self::$nextSlotHrMsByHost,
             'backoffUntilHrMs' => self::$backoffUntilHrMs,
             'backoffLevel' => self::$backoffLevel,
-            'limiterFreeTokens' => $freeTokens,
+            'limiterFreeTokensByHost' => $freeTokens,
             'sharedLedgerPath' => self::$defaultLedgerPath,
         ];
     }
@@ -562,23 +587,48 @@ final class MusicBrainzApi
     }
 
     /**
-     * Lazily initialize the static per-host limiter channel.
+     * The pacing/limiter key for a dial target [S-mb-009 /
+     * musicbrainz-009]: the lowercase host of the URL actually being
+     * dialed, so every exchange bills the budget of the service it
+     * touches. parse_url failure or a missing host collapses to the
+     * canonical API host (the conservative direction: pace where the
+     * traffic already costs, never for free) — the transport refuses
+     * unparseable targets before any byte leaves, so this arm is belt-
+     * only.
+     */
+    private static function hostKeyFor(string $url): string
+    {
+        $parts = parse_url($url);
+        $host = is_array($parts) && isset($parts['host']) && is_string($parts['host'])
+            ? strtolower($parts['host'])
+            : '';
+
+        return $host === '' ? SharedRateLedger::HOST_KEY_FALLBACK : $host;
+    }
+
+    /**
+     * Lazily initialize the static per-host limiter channel for one host.
      *
      * Only constructs the channel the first time we're actually inside a
      * coroutine. In non-coroutine contexts (CLI, PHPUnit) this is a no-op
      * and the limiter falls back to per-instance rate limiting only
      * (see acquireLimiterSlot()/releaseLimiterSlot()).
      *
+     * [S-mb-009] One channel per dialled host in a process-wide map, so
+     * the MAX_CONCURRENT_PER_HOST cap is genuinely per host — a cover-art
+     * walk holds CAA/archive.org permits, never musicbrainz.org's.
+     *
      * @since SV-4.5
      */
-    private function initLimiterChannel(): void
+    private function initLimiterChannel(string $hostKey): void
     {
-        if (self::$limiterChannel === null && self::inCoroutineContext()) {
-            self::$limiterChannel = new \Swoole\Coroutine\Channel(self::MAX_CONCURRENT_PER_HOST);
+        if (!isset(self::$limiterChannels[$hostKey]) && self::inCoroutineContext()) {
+            $channel = new \Swoole\Coroutine\Channel(self::MAX_CONCURRENT_PER_HOST);
             // Pre-fill with available slots
             for ($i = 0; $i < self::MAX_CONCURRENT_PER_HOST; $i++) {
-                self::$limiterChannel->push(true);
+                $channel->push(true);
             }
+            self::$limiterChannels[$hostKey] = $channel;
         }
     }
 
@@ -592,14 +642,17 @@ final class MusicBrainzApi
      *
      * @since SV-4.5
      */
-    private function acquireLimiterSlot(): void
+    private function acquireLimiterSlot(string $hostKey): void
     {
         if (!self::inCoroutineContext()) {
             return;
         }
 
-        $this->initLimiterChannel();
-        self::$limiterChannel?->pop();
+        $this->initLimiterChannel($hostKey);
+        // Read through ?? (never a raw offset): an unset host key must
+        // degrade to a no-op rather than emit an undefined-key warning.
+        $channel = self::$limiterChannels[$hostKey] ?? null;
+        $channel?->pop();
     }
 
     /**
@@ -607,20 +660,26 @@ final class MusicBrainzApi
      *
      * @since SV-4.5
      */
-    private function releaseLimiterSlot(): void
+    private function releaseLimiterSlot(string $hostKey): void
     {
-        if (!self::inCoroutineContext() || self::$limiterChannel === null) {
+        if (!self::inCoroutineContext()) {
             return;
         }
 
-        self::$limiterChannel->push(true);
+        $channel = self::$limiterChannels[$hostKey] ?? null;
+        $channel?->push(true);
     }
 
     /**
      * Make an HTTP request with per-host rate limiting and backoff.
      *
      * SV-4.5: Uses static per-host concurrency limiter to prevent
-     * overwhelming MusicBrainz with concurrent requests.
+     * overwhelming each service host with concurrent requests.
+     * [S-mb-009 / musicbrainz-009]: BOTH layers below are keyed by the
+     * host actually being dialed — the pacing reservation bills that
+     * host's bucket and the SV-4.5 permit comes from that host's channel
+     * — so a cover-art walk through coverartarchive.org / archive.org
+     * spends CAA's budget, not musicbrainz.org's.
      *
      * @param string $url Full URL to request
      * @param array<string, string> $headers Request headers
@@ -637,16 +696,21 @@ final class MusicBrainzApi
         array $query = [],
         array $options = []
     ): HttpResponse {
+        // [S-mb-009] One host key for both pacing layers: derived from
+        // the URL this call dials, so every leg of a multi-host walk pays
+        // the budget of the service it touches.
+        $hostKey = self::hostKeyFor($url);
+
         // [S-musicbrainz-04] / phlix-musicbrainz-003: pace (and park) BEFORE
         // taking a limiter permit. The SV-4.5 permit must bound only the
         // live exchange — holding one across a pacing/backoff sleep strands
         // the other per-host slot and lets parked callers throttle each
         // other. A refused non-coroutine multi-second park throws here,
         // before any permit exists, so no slot can leak.
-        $this->applyRateLimiting();
+        $this->applyRateLimiting($hostKey);
 
         // SV-4.5: Acquire slot from static per-host limiter before making request
-        $this->acquireLimiterSlot();
+        $this->acquireLimiterSlot($hostKey);
 
         try {
             $response = $this->httpClient->get($url, $headers, $query, $options);
@@ -669,7 +733,7 @@ final class MusicBrainzApi
             return $response;
         } finally {
             // SV-4.5: Release slot back to limiter after request completes
-            $this->releaseLimiterSlot();
+            $this->releaseLimiterSlot($hostKey);
         }
     }
 
@@ -1455,6 +1519,14 @@ final class MusicBrainzApi
      * before the trust set is consulted (S-musicbrainz-11), so the API and
      * transport answers agree on every probe shape.
      *
+     * Pacing law [S-mb-009 / musicbrainz-028]: every hop of this walk is a
+     * paced exchange — each leg goes through requestWithLimiting(), which
+     * reserves a slot from the bucket of the host it is dialing (CAA hops
+     * pay CAA's budget, archive.org hops pay archive.org's, never the
+     * musicbrainz.org API budget; see {@see self::applyRateLimiting()}).
+     * This is the API-layer walk; the transport's own shared JSON walk in
+     * HttpClient::get() states its contrasting law there.
+     *
      * @param mixed  $url         Image URL candidate
      * @param string $releaseMbid Gated release MBID the archive.org leg binds to
      *
@@ -1833,6 +1905,18 @@ final class MusicBrainzApi
      * Apply rate limiting to respect MusicBrainz's 1 req/s limit, plus the
      * backoff window a 429/503 opened (M-MUSICBRAINZ-08).
      *
+     * [S-mb-009 / musicbrainz-009] The slot ledger is keyed by host: the
+     * $hostKey names the service the caller is about to dial, and the
+     * reservation bills THAT bucket — on the shared path through the
+     * ledger's per-host map, on the per-process path through
+     * self::$nextSlotHrMsByHost. A multi-hop artwork walk therefore spends
+     * coverartarchive.org's / archive.org's budget instead of
+     * musicbrainz.org's, and interleaved API and image legs never starve
+     * each other. The backoff window and escalation level stay host-wide
+     * on purpose: a 429/503 is a signal against the client's IP, so a
+     * throttle learned from any service parks every further dial — the
+     * conservative direction.
+     *
      * S-mb-002: when a {@see SharedRateLedger} is wired, the slot
      * reservation happens THERE — in one flock-guarded read-modify-write —
      * so the bucket caps the AGGREGATE across every process sharing the
@@ -1864,17 +1948,17 @@ final class MusicBrainzApi
      * and co-fire unbilled (S-mb-002 r1). The caller-facing throw happens
      * before any lock is held across the sleep.
      */
-    private function applyRateLimiting(): void
+    private function applyRateLimiting(string $hostKey): void
     {
         $now = $this->monotonicMs();
 
-        // S-mb-002, shared path: reserve across every process on this
-        // machine. The ledger never throws for an I/O reason, so
-        // 'unavailable' falls through to the per-process bucket below —
-        // degraded pacing, never a hard leg failure. A refusal is thrown
-        // only when the blocking production sleeper would freeze the
-        // worker outside a coroutine; everywhere else it is honoured by
-        // parking to the window edge and dialing, so the reservation is
+        // S-mb-002, shared path: reserve this host's slot across every
+        // process on this machine. The ledger never throws for an I/O
+        // reason, so 'unavailable' falls through to the per-process bucket
+        // below — degraded pacing, never a hard leg failure. A refusal is
+        // thrown only when the blocking production sleeper would freeze
+        // the worker outside a coroutine; everywhere else it is honoured
+        // by parking to the window edge and dialing, so the reservation is
         // told to bill the refused slot (see the 003 law above).
         if ($this->rateLedger !== null) {
             $honoursRefusal = !($this->usesBlockingDefaultSleeper && !self::inCoroutineContext());
@@ -1883,7 +1967,8 @@ final class MusicBrainzApi
                 $this->rateLimitDelay,
                 $now,
                 $this->rateLimitDelay,
-                $honoursRefusal
+                $honoursRefusal,
+                $hostKey
             );
             if ($outcome['status'] === 'reserved') {
                 if ($outcome['waitMs'] > 0) {
@@ -1917,12 +2002,15 @@ final class MusicBrainzApi
             // degrade to the per-process bucket below, never hard-fail.
         }
 
-        // Reserve the slot BEFORE yielding (MBS-1): read-and-advance of the
-        // process-wide next-award stamp has no yield point between them, so
-        // overlapping coroutines each claim a distinct slot and stack
-        // rateLimitDelay apart instead of all observing the same stale
-        // last-dispatch stamp and co-firing after one sleep.
-        $slot = max($now, self::$nextSlotHrMs ?? $now);
+        // Reserve the slot BEFORE yielding (MBS-1): read-and-advance of
+        // this host's process-wide next-award stamp has no yield point
+        // between them, so overlapping coroutines each claim a distinct
+        // slot and stack rateLimitDelay apart instead of all observing the
+        // same stale last-dispatch stamp and co-firing after one sleep.
+        // [S-mb-009] The stamp is per host: musicbrainz.org's bucket never
+        // waits on a cover-art walk's reservations and vice versa.
+        $nextForHost = self::$nextSlotHrMsByHost[$hostKey] ?? null;
+        $slot = max($now, $nextForHost ?? $now);
 
         if (self::$backoffUntilHrMs !== null && self::$backoffUntilHrMs > $slot) {
             $slot = self::$backoffUntilHrMs;
@@ -1947,7 +2035,7 @@ final class MusicBrainzApi
             ));
         }
 
-        self::$nextSlotHrMs = $slot + $this->rateLimitDelay;
+        self::$nextSlotHrMsByHost[$hostKey] = $slot + $this->rateLimitDelay;
 
         if ($waitMs > 0) {
             ($this->sleeper)($waitMs);

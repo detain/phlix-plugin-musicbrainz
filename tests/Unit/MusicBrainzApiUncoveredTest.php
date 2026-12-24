@@ -262,8 +262,8 @@ final class MusicBrainzApiUncoveredTest extends TestCase
     }
 
     /**
-     * [S-musicbrainz-19] the pacing law of $nextSlotHrMs, told without any
-     * wall-clock ceiling: every exchange reserves the slot AFTER it
+     * [S-musicbrainz-19] the pacing law of $nextSlotHrMsByHost, told without
+     * any wall-clock ceiling: every exchange reserves the slot AFTER it
      * (slot + delay), so the following call's park equals the reservation's
      * remaining depth — exactly 1000ms, then 2000ms with the seam sleeper
      * freezing time — and a call arriving at/after the reserved slot pays
@@ -305,7 +305,7 @@ final class MusicBrainzApiUncoveredTest extends TestCase
         $this->assertSame([], $waits, 'A clear slot never parks.');
         $this->assertSame(
             101000,
-            MusicBrainzApi::processStateForTesting()['nextSlotHrMs'],
+            MusicBrainzApi::processStateForTesting()['nextSlotHrMsByHost']['musicbrainz.org'],
             'The exchange reserves slot + delay up front.'
         );
 
@@ -428,7 +428,7 @@ final class MusicBrainzApiUncoveredTest extends TestCase
 
         $sleeper = static function (int $ms) use ($record): void {
             $record('park');
-            $tokens = MusicBrainzApi::processStateForTesting()['limiterFreeTokens'];
+            $tokens = MusicBrainzApi::processStateForTesting()['limiterFreeTokensByHost']['musicbrainz.org'] ?? null;
             $record('tokens:' . ($tokens === null ? 'null' : (string) $tokens));
         };
 

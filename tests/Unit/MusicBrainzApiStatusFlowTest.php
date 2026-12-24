@@ -76,14 +76,15 @@ final class MusicBrainzApiStatusFlowTest extends TestCase
 
     /**
      * MBS-1 disclosed rotation: pacing slots are reserved process-wide up
-     * front, and the no-op test sleeper never lets real time pass, so a
-     * reserved slot would stay "in the future" forever. Advance the fake
-     * clock one millisecond past the reservation to model the elapsed
-     * park (the backoff level/window state is left untouched).
+     * front (per host since S-mb-009 — these pins dial only
+     * musicbrainz.org), and the no-op test sleeper never lets real time
+     * pass, so a reserved slot would stay "in the future" forever. Advance
+     * the fake clock one millisecond past the reservation to model the
+     * elapsed park (the backoff level/window state is left untouched).
      */
     private function elapsePacingSlot(): void
     {
-        $reservation = MusicBrainzApi::processStateForTesting()['nextSlotHrMs'];
+        $reservation = MusicBrainzApi::processStateForTesting()['nextSlotHrMsByHost']['musicbrainz.org'] ?? null;
         $this->now = max($this->now, (($reservation ?? $this->now) + 1));
     }
 
