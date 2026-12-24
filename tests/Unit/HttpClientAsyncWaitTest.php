@@ -888,6 +888,47 @@ final class HttpClientAsyncWaitTest extends TestCase
         );
     }
 
+    /**
+     * [S-mb-016 / musicbrainz-035] The async budget is ONE number read at
+     * two places: the timeout handed to the library config here, and the
+     * (timeout + 1) s deadline the cooperative wait enforces — the give-up
+     * cases above pin the second. This pins the first: a mutation dropping
+     * (or altering) the config arm lets the library fall back to its own
+     * default per-request timeout while the wait still bounds on the
+     * constructor's number, silently splitting one budget into two — the
+     * async half of the budget-coupling this belt exists to pin.
+     */
+    public function testAsyncClientConfigCarriesTheConstructorTimeout(): void
+    {
+        $client = $this->scriptClient('respond', $this->makeResponse(200, 'ok'));
+        $config = null;
+        $http = new HttpClient(
+            7,
+            static function (array $capturedConfig) use ($client, &$config): object {
+                $config = $capturedConfig;
+
+                return $client;
+            },
+            static function (int $microseconds): void {
+                unset($microseconds);
+            }
+        );
+
+        $http->get('https://musicbrainz.org/ws/2/artist/timeout-pin');
+
+        $this->assertIsArray($config, 'The factory must receive the transport config.');
+        $this->assertArrayHasKey(
+            'timeout',
+            $config,
+            'The async transport timeout must be explicit, never a library default.'
+        );
+        $this->assertSame(
+            7,
+            $config['timeout'],
+            'The dial budget handed the library and the wait deadline read the same constructor number.'
+        );
+    }
+
     public function testSharedAsyncClientKeepsAbandonedExchangeInertAndNextExchangeClean(): void
     {
         $client = $this->scriptClient('hang');

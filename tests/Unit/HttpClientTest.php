@@ -806,6 +806,86 @@ final class HttpClientTest extends TestCase
         );
     }
 
+    /**
+     * [S-mb-016 / musicbrainz-035] Hand the blocking leg a byte budget and
+     * return the exact CURLOPT_WRITEFUNCTION it installs, read back through
+     * the S-mb-008 capture seam. Production posture (allowLoopbackHttp
+     * false): the dial then self-refuses on PROTOCOLS before any byte
+     * arrives, so the captured callback stays at its empty-buffer start —
+     * every chunk fed to it below is the test's own. A fresh client (and a
+     * fresh closure) per call: the callback accumulates into getBlocking's
+     * by-reference $body, so one closure cannot answer independent sizes.
+     *
+     * @return (callable(mixed, string): int)|null
+     */
+    private function captureBlockingWriteFunction(int $budget): ?callable
+    {
+        $captured = null;
+        $silent = static function (string $event, array $context): void {
+            unset($event, $context);
+        };
+
+        $client = new HttpClient(10, null, null, false, $silent);
+        $client->setBlockingOptionsSinkForTesting(static function (array $options) use (&$captured): void {
+            $captured = $options;
+        });
+
+        $getBlocking = new \ReflectionMethod(HttpClient::class, 'getBlocking');
+        $getBlocking->invoke($client, self::endpoint('/get'), [], ['maxResponseBytes' => $budget]);
+
+        $this->assertIsArray($captured, 'The budgeted blocking dial must hand its option map to the capture seam.');
+
+        $write = $captured[CURLOPT_WRITEFUNCTION] ?? null;
+
+        return is_callable($write) ? $write : null;
+    }
+
+    /**
+     * [S-mb-016 / musicbrainz-035] The coupling pin, by name: the async leg
+     * has no pre-buffer abort — its size gate is the overBudget() refusal in
+     * the success callback — and what the resident venue actually leans on
+     * for mid-transfer enforcement is the blocking leg's WRITEFUNCTION abort
+     * (the async arm is structurally dead for https under the Swoole loop,
+     * [phlix-musicbrainz-001]). The finding recorded that shared budget law
+     * as ACCIDENTAL coupling nothing pinned; here the two legs' refusals are
+     * set side by side on identical inputs: a delivered body of N bytes
+     * against a budget of B must be ACCEPTED by the write callback (it
+     * returns the chunk length, so libcurl keeps transferring) and read as
+     * within-budget by overBudget() exactly when N <= B, and ABORTED (short
+     * return — curl's WRITEFUNCTION abort) / refused exactly when N > B.
+     * A comparison drift on either leg (>= for >, an off-by-one) reddens it
+     * against the other.
+     */
+    public function testAsyncOverBudgetRefusalIsCoupledToTheBlockingWriteFunctionAbort(): void
+    {
+        $budget = 4096;
+        $overBudget = new \ReflectionMethod(HttpClient::class, 'overBudget');
+
+        foreach ([1, $budget - 1, $budget, $budget + 1, 2 * $budget] as $size) {
+            $write = $this->captureBlockingWriteFunction($budget);
+            $this->assertNotNull(
+                $write,
+                'A budgeted blocking dial must install the CURLOPT_WRITEFUNCTION abort.'
+            );
+
+            $body = str_repeat('x', $size);
+            $blockingAccepts = $write(null, $body) === strlen($body);
+            $asyncAccepts = !((bool) $overBudget->invoke(null, null, $body, $budget));
+            $expected = $size <= $budget;
+
+            $this->assertSame(
+                $expected,
+                $blockingAccepts,
+                "The blocking WRITEFUNCTION must accept exactly up to the budget ({$size} bytes against {$budget})."
+            );
+            $this->assertSame(
+                $expected,
+                $asyncAccepts,
+                "The async overBudget() body arm must refuse exactly past the same bound ({$size} bytes against {$budget}) — one budget law, both legs (musicbrainz-035)."
+            );
+        }
+    }
+
     public function testGetReturnsNullOnTimeout(): void
     {
         // Declared last: the single-threaded built-in server spends the
