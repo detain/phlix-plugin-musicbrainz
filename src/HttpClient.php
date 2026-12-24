@@ -73,6 +73,18 @@ namespace Phlix\Plugin\MusicBrainz;
  * had already announced, and a partial WRITEFUNCTION buffer never rides
  * back as a complete 200.
  *
+ * Connection reuse (S-mb-025 bundle) [musicbrainz-042]: the blocking leg —
+ * the leg production actually runs — keeps ONE cURL handle per origin per
+ * process instead of dialing a fresh one per exchange, so the TCP+TLS
+ * handshake is paid once per origin and the keep-alive law finally governs
+ * the transport that carries the traffic (the async memo that pinned it is
+ * the structurally-dead arm for production https). The memo is
+ * fork-guarded: an entry built under a different pid is discarded, never
+ * driven, and the child rebuilds its own handle. The leg also declares
+ * gzip (CURLOPT_ENCODING), which ws/2 and the Cover Art Archive serve;
+ * libcurl decodes transparently, so the byte budgets keep counting
+ * delivered content.
+ *
  * @package Phlix\Plugin\MusicBrainz
  */
 final class HttpClient implements HttpClientInterface
@@ -157,9 +169,47 @@ final class HttpClient implements HttpClientInterface
      * record, never on the client, so an abandoned exchange's late callbacks
      * stay inert on the shared client.
      *
+     * [musicbrainz-042 / S-mb-025] This memo documented a keep-alive law the
+     * production transport did not obey: under the Swoole loop the async arm
+     * is structurally dead for https [phlix-musicbrainz-001], so the reuse it
+     * offers never carries the traffic. The blocking leg now keeps its own
+     * per-origin handle memo ({@see self::$blockingHandles}) and the law holds
+     * on the leg that actually dials.
+     *
      * @var array<int, object>
      */
     private array $asyncClients = [];
+
+    /**
+     * Memoized blocking cURL handles, keyed by dial origin (scheme://host:port)
+     * [musicbrainz-042 / S-mb-025]. One handle per origin per process replaces
+     * the fresh curl_init() the leg used to pay for every exchange: libcurl
+     * keeps its connection cache ON the handle, so a per-call handle threw the
+     * whole TCP+TLS handshake away on each request while the keep-alive law
+     * above described a leg production never runs.
+     *
+     * Safe to reuse because getBlocking() re-installs the ENTIRE option map on
+     * every dial — including the body callback, which is now installed
+     * unconditionally rather than only in budgeted mode. A memoized handle
+     * that carried a previous exchange's closure would otherwise swallow (or
+     * misdirect) the next exchange's body, which is why RETURNTRANSFER is no
+     * longer the unbudgeted sink: the write callback is the one body sink for
+     * every dial, so no per-call state can survive on the shared handle.
+     *
+     * Fork-safe [S-mb-025 acceptance]: each entry is stamped with the pid that
+     * built it, and an entry from a different pid is discarded before use — a
+     * forked child never drives its parent's handle (the socket and its TLS
+     * session belong to the parent), it builds its own.
+     *
+     * The key space is bounded by the trust fence, not by caller goodwill:
+     * every dialable host is musicbrainz.org / coverartarchive.org /
+     * archive.org (apex or true subdomain) or, in fixture posture only, a
+     * loopback server — so the memo holds a handful of handles, never an
+     * unbounded map.
+     *
+     * @var array<string, array{0: int|false, 1: \CurlHandle}>
+     */
+    private array $blockingHandles = [];
 
     /**
      * @param (callable(array<string, mixed>): object)|null $asyncClientFactory
@@ -1141,6 +1191,14 @@ final class HttpClient implements HttpClientInterface
      * Carries the HTTP status and the rate-limiting/conditional-headers
      * upstream; bodies are returned only for 2xx-3xx exchanges.
      *
+     * The handle is memoized per origin for the life of the process
+     * [musicbrainz-042 / S-mb-025] — see {@see self::$blockingHandles} for why
+     * that is safe to reuse and how the fork shape is guarded — and every
+     * exchange declares gzip through CURLOPT_ENCODING. Because the memo
+     * survives one call, the whole option map (body callback included) is
+     * re-installed on each dial: nothing per-exchange may live on the handle
+     * between calls.
+     *
      * A nonzero curl_errno after the transfer is decisive [musicbrainz-008]:
      * the exchange never completed whatever status the wire had already
      * announced, so it yields the transport-failure shape — with the cause
@@ -1161,8 +1219,19 @@ final class HttpClient implements HttpClientInterface
             return HttpResponse::failure();
         }
 
-        $ch = curl_init();
-        if ($ch === false) {
+        // [musicbrainz-042 / S-mb-025] The handle comes from the per-origin
+        // memo, not from a fresh curl_init(): libcurl's connection cache lives
+        // on the handle, so reusing it is what makes the keep-alive and
+        // TLS-session reuse the async memo has always documented real on the
+        // leg production actually dials. An unparseable URL has no origin to
+        // key on and is refused here, before any socket work.
+        $origin = self::originKey($url);
+        if ($origin === null) {
+            return HttpResponse::failure();
+        }
+
+        $ch = $this->memoBlockingHandle($origin);
+        if ($ch === null) {
             return HttpResponse::failure();
         }
 
@@ -1193,7 +1262,13 @@ final class HttpClient implements HttpClientInterface
         $tooLarge = false;
         $curlOptions = [
             CURLOPT_URL => $url,
-            CURLOPT_RETURNTRANSFER => $maxResponseBytes === 0,
+            // [musicbrainz-042 / S-mb-025] No CURLOPT_RETURNTRANSFER: the
+            // write callback below is the body sink for EVERY dial, budgeted
+            // or not. That is what makes a memoized handle safe to reuse — the
+            // alternative left the unbudgeted leg reading its body out of
+            // curl_exec()'s return value, so a stale callback installed by a
+            // previous budgeted exchange would silently steal the next
+            // exchange's bytes.
             CURLOPT_TIMEOUT => $this->timeout,
             // [musicbrainz-013] Without this, libcurl installs SIGALRM-based
             // DNS/alarm timeouts: a resident Workerman/Swoole worker owns its
@@ -1239,6 +1314,18 @@ final class HttpClient implements HttpClientInterface
             CURLOPT_PROXY => '',
             CURLOPT_HTTPHEADER => $this->buildHeaders($headers),
             CURLOPT_USERAGENT => $userAgent,
+            // [musicbrainz-042 / S-mb-025] Ask for the compression ws/2 and
+            // the Cover Art Archive already serve: the JSON payloads are
+            // repetitive text and album art is a bitmap, so the win is
+            // bandwidth and time-to-first-byte, not correctness. libcurl
+            // sends "Accept-Encoding: gzip" and decodes transparently, so
+            // every byte budget in this file keeps counting DELIVERED content
+            // — the wire length never reaches the accounting. Without this
+            // option libcurl advertises NOTHING (measured: no Accept-Encoding
+            // line reaches the server at all), which is how a transport that
+            // never declines to decode still declined to be offered a
+            // compressed body.
+            CURLOPT_ENCODING => 'gzip',
             CURLOPT_HEADERFUNCTION => static function (
                 $handle,
                 string $header
@@ -1272,29 +1359,31 @@ final class HttpClient implements HttpClientInterface
             },
         ];
 
-        if ($maxResponseBytes > 0) {
-            // Pre-buffer cap: chunks accumulate only up to the budget, and
-            // the chunk that would cross it aborts the transfer outright
-            // (returning a short count is curl's WRITEFUNCTION abort).
-            $curlOptions[CURLOPT_WRITEFUNCTION] = static function (
-                $handle,
-                string $chunk
-            ) use (
-                &$body,
-                &$tooLarge,
-                $maxResponseBytes
-            ): int {
-                if (strlen($body) + strlen($chunk) > $maxResponseBytes) {
-                    $tooLarge = true;
+        // The body sink, installed on EVERY dial [S-mb-025]: a memoized handle
+        // must never carry the previous exchange's callback into the next one,
+        // so there is exactly one place a body is written and it is re-bound
+        // per call. With a byte budget the accumulation is capped — the chunk
+        // that would cross it aborts the transfer outright (returning a short
+        // count is curl's WRITEFUNCTION abort); without one the callback is a
+        // plain accumulator, which is what RETURNTRANSFER used to do.
+        $curlOptions[CURLOPT_WRITEFUNCTION] = static function (
+            $handle,
+            string $chunk
+        ) use (
+            &$body,
+            &$tooLarge,
+            $maxResponseBytes
+        ): int {
+            if ($maxResponseBytes > 0 && strlen($body) + strlen($chunk) > $maxResponseBytes) {
+                $tooLarge = true;
 
-                    return 0;
-                }
+                return 0;
+            }
 
-                $body .= $chunk;
+            $body .= $chunk;
 
-                return strlen($chunk);
-            };
-        }
+            return strlen($chunk);
+        };
 
         if ($this->blockingOptionsSink !== null) {
             // [S-mb-008] Test seam: capture the exact option array handed to
@@ -1306,11 +1395,15 @@ final class HttpClient implements HttpClientInterface
 
         curl_setopt_array($ch, $curlOptions);
 
-        $response = curl_exec($ch);
+        $completed = curl_exec($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $errno = curl_errno($ch);
 
         if ($tooLarge) {
+            // Our own abort left the socket mid-transfer: the connection is
+            // not a known-good one to hand the next exchange.
+            $this->forgetBlockingHandle($origin);
+
             return HttpResponse::contentTooLarge();
         }
 
@@ -1327,6 +1420,12 @@ final class HttpClient implements HttpClientInterface
             // else dies here, as the transport-failure shape, with the
             // cause identity on the transport's diagnostic line — the
             // symmetric posture the async leg keeps [phlix-musicbrainz-051].
+            //
+            // [S-mb-025] The memo entry goes with it: a handle whose transfer
+            // died has an unknown connection state, and the whole point of the
+            // reuse is to keep GOOD handshakes, not to launder a broken one.
+            // The next dial builds a fresh handle.
+            $this->forgetBlockingHandle($origin);
             $this->reportBlockingTransportError($url, $errno, (string) curl_error($ch));
 
             return HttpResponse::failure();
@@ -1344,15 +1443,93 @@ final class HttpClient implements HttpClientInterface
             return HttpResponse::failure();
         }
 
-        if ($maxResponseBytes > 0) {
-            $response = $body;
-        }
-
-        if (!is_string($response) || $httpCode >= 400) {
+        // The body is the accumulator, never curl_exec()'s return value
+        // [S-mb-025]: the write callback is installed on every dial, so a
+        // completed transfer returns true here and the bytes live in $body.
+        // $completed staying anything else is a transfer that did not deliver
+        // the shape we asked for — the same refusal the old `!is_string()`
+        // guard made when RETURNTRANSFER was the unbudgeted sink.
+        if ($completed !== true || $httpCode >= 400) {
             return new HttpResponse($httpCode > 0 ? $httpCode : null, null, $responseHeaders);
         }
 
-        return new HttpResponse($httpCode, $response, $responseHeaders);
+        return new HttpResponse($httpCode, $body, $responseHeaders);
+    }
+
+    /**
+     * The memo key for a dial: its origin (scheme://host:port, host
+     * lower-cased) [musicbrainz-042 / S-mb-025].
+     *
+     * Keep-alive is an ORIGIN law — libcurl never reuses a connection across
+     * hosts or ports — so the origin is exactly the right granularity, and
+     * nothing coarser is safe: two URLs that share a path on different hosts
+     * must not share a handle. A URL with no host (or an unparseable one) has
+     * no origin to key on and no legal dial either; the caller refuses it.
+     * The path and query are deliberately absent from the key: they change per
+     * request and are re-set on the handle every call.
+     */
+    private static function originKey(string $url): ?string
+    {
+        $parts = parse_url($url);
+        if (!is_array($parts)) {
+            return null;
+        }
+
+        $scheme = $parts['scheme'] ?? null;
+        $host = $parts['host'] ?? null;
+        if (!is_string($scheme) || $scheme === '' || !is_string($host) || $host === '') {
+            return null;
+        }
+
+        $port = $parts['port'] ?? null;
+
+        return strtolower($scheme) . '://' . strtolower($host)
+            . (is_int($port) ? ':' . $port : '');
+    }
+
+    /**
+     * Take the memoized handle for an origin, building one when the memo has
+     * no live entry [musicbrainz-042 / S-mb-025].
+     *
+     * Fork law: an entry stamped with a pid other than the caller's is
+     * discarded before use, never driven. A forked child inherits the PARENT's
+     * socket — writing to it interleaves two processes' HTTP on one
+     * connection, and the TLS session belongs to the parent's libcurl state —
+     * so the child's first dial rebuilds its own handle. The discarded entry is
+     * simply dropped: PHP 8 releases a CurlHandle when its last reference
+     * goes (the repo retired `curl_close()` as a no-op in `1fd6beb`), and the
+     * child must not close what the parent still owns anyway.
+     */
+    private function memoBlockingHandle(string $origin): ?\CurlHandle
+    {
+        $pid = getmypid();
+        $entry = $this->blockingHandles[$origin] ?? null;
+
+        if ($entry !== null) {
+            if ($entry[0] === $pid) {
+                return $entry[1];
+            }
+
+            unset($this->blockingHandles[$origin]);
+        }
+
+        $handle = curl_init();
+        if ($handle === false) {
+            return null;
+        }
+
+        $this->blockingHandles[$origin] = [$pid, $handle];
+
+        return $handle;
+    }
+
+    /**
+     * Drop an origin's memoized handle after a transfer that left the
+     * connection's state unknown [S-mb-025]. The next dial rebuilds.
+     */
+    private function forgetBlockingHandle(string $origin): void
+    {
+        unset($this->blockingHandles[$origin]);
     }
 
     /**
