@@ -1,0 +1,366 @@
+<?php
+
+/**
+ * Cross-process (shared-flock) pacing ledger for the MusicBrainz client.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
+
+declare(strict_types=1);
+
+namespace Phlix\Plugin\MusicBrainz;
+
+/**
+ * File-backed cross-process pacing state — the next-slot stamp, the
+ * rate-limit park window and its escalation level — guarded by one flock.
+ *
+ * M-MUSICBRAINZ-10 / S-mb-002: MusicBrainz's ~1 req/s etiquette is enforced
+ * PER IP, and a resident phlix server runs several worker processes. Pacing
+ * state that lives only in one process's statics lets every worker pay its
+ * own 1 req/s and multiply the aggregate past the venue constraint, and a
+ * 429 learned by one worker left the others bursting anyway. This ledger
+ * makes both signals cross-process through one small state file:
+ *
+ *  - Shared token bucket: {@see self::reserveSlotMs()} is an atomic
+ *    read-modify-write under LOCK_EX. With N processes contending, each
+ *    awarded slot lands one delay after the previous one ACROSS all of
+ *    them, so the aggregate rate is capped at the configured rate rather
+ *    than multiplied by the worker count. (The bucket was chosen over a
+ *    single-drainer flock election deliberately: the enrichment queue is
+ *    per-process in-memory work, so an election would strand every
+ *    non-elected worker's backlog — capping the shared request rate is
+ *    what actually protects the IP.)
+ *  - Shared backoff: {@see self::noteRateLimitedMs()} widens one park
+ *    window that every reader honours before its next slot, and
+ *    {@see self::noteSuccess()} clears it.
+ *
+ * Timestamps are monotonic milliseconds as handed in by the caller's clock.
+ * The production clock is hrtime-based (CLOCK_MONOTONIC), which is
+ * system-wide, so the stamps are comparable across processes on one machine;
+ * tests drive both actors from one shared fake clock.
+ *
+ * Every operation degrades honestly: when the state file cannot be opened,
+ * locked, read or written, the method reports unavailability (null / false /
+ * 'unavailable') and the caller falls back to its per-process pacing. The
+ * ledger never throws for an I/O reason — a temp-dir hiccup must not turn
+ * into a hard enrichment failure. Corrupt bytes decode to the empty state,
+ * and stamps further ahead than {@see self::STALE_HORIZON_MS} are dropped
+ * (a state file cannot survive the monotonic clock's reboot reset, so a
+ * far-future stamp is either pre-boot residue or garbage and must never
+ * park the machine forever).
+ *
+ * @package Phlix\Plugin\MusicBrainz
+ * @since 0.4.0
+ *
+ * @phpstan-type State array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int}
+ */
+final class SharedRateLedger
+{
+    /**
+     * Largest gap a stored stamp may legitimately have ahead of "now".
+     * Both bounded writers keep it inside this horizon: a park window is
+     * capped at MusicBrainzApi::MAX_BACKOFF_MS (60 s) and one reserved slot
+     * bills at most MAX_RATE_LIMIT_DELAY_MS (60 s) onto the next, so a real
+     * award never lies more than 120 s ahead of the clock that wrote it.
+     * Anything further out cannot be reached by the live clock inside that
+     * bound — it is pre-reboot residue or garbage — and is dropped instead
+     * of parking every caller on the machine forever.
+     */
+    public const STALE_HORIZON_MS = 120000;
+
+    /**
+     * @param string $statePath Absolute path of the shared state file. The
+     *                          parent directory must exist and be writable;
+     *                          the file itself is created lazily on the
+     *                          first transaction.
+     */
+    public function __construct(private readonly string $statePath)
+    {
+    }
+
+    /**
+     * Absolute path of the state file this ledger coordinates through.
+     */
+    public function statePath(): string
+    {
+        return $this->statePath;
+    }
+
+    /**
+     * Reserve the next pacing slot across every process sharing this file.
+     *
+     * The reservation IS the shared token bucket: the awarded slot is
+     * max(now, stored next-slot, stored park window) and the stored stamp
+     * advances to slot + delayMs — all inside one LOCK_EX critical section,
+     * so contending actors stack one delay apart instead of co-firing.
+     *
+     * A refusal (the window lies further out than $maxWaitMs) consumes
+     * nothing: the state is not written, mirroring the per-process law that
+     * a refused attempt does not burn a slot (phlix-musicbrainz-003).
+     *
+     * @param int $delayMs   Spacing one reserved slot bills onto the next.
+     * @param int $nowMs     Monotonic millisecond stamp of the caller.
+     * @param int $maxWaitMs Largest park the caller may honour; beyond it the
+     *                     reservation is refused without being consumed.
+     *
+     * @return array{status: 'reserved'|'refused'|'unavailable', waitMs: int}
+     *         'reserved'  — waitMs must elapse before the exchange;
+     *         'refused'   — the window exceeds $maxWaitMs and nothing was
+     *                       consumed (waitMs reports how far out it lies);
+     *         'unavailable' — the state file could not be transacted, the
+     *                       caller must degrade to per-process pacing.
+     */
+    public function reserveSlotMs(int $delayMs, int $nowMs, int $maxWaitMs): array
+    {
+        /** @var array{status: 'reserved'|'refused', waitMs: int}|null $outcome */
+        $outcome = $this->transact(
+            static function (array $state) use ($delayMs, $nowMs, $maxWaitMs): array {
+                $nextSlotMs = self::freshOr($state['nextSlotMs'], $nowMs) ?? $nowMs;
+                $windowMs = self::freshOr($state['backoffUntilMs'], $nowMs);
+
+                $slot = max($nowMs, $nextSlotMs);
+                if ($windowMs !== null && $windowMs > $slot) {
+                    $slot = $windowMs;
+                }
+
+                $waitMs = $slot - $nowMs;
+                if ($waitMs > $maxWaitMs) {
+                    return [null, ['status' => 'refused', 'waitMs' => $waitMs]];
+                }
+
+                // Persist the clamped bucket state alongside the award, so a
+                // stale stamp self-heals on the first touch instead of being
+                // re-dropped on every read.
+                $state['nextSlotMs'] = $slot + $delayMs;
+                $state['backoffUntilMs'] = $windowMs;
+
+                return [$state, ['status' => 'reserved', 'waitMs' => $waitMs]];
+            }
+        );
+
+        return $outcome ?? ['status' => 'unavailable', 'waitMs' => 0];
+    }
+
+    /**
+     * Current shared escalation level, or null when the file is unreachable.
+     * The level is a bounded ladder (a cap-climbed int, reset by any
+     * genuine success), so a pre-reboot carry-over is harmless here and is
+     * not horizon-clamped.
+     */
+    public function backoffLevel(): ?int
+    {
+        /** @var int|null $level */
+        $level = $this->transact(
+            static fn (array $state): array => [null, $state['backoffLevel']]
+        );
+
+        return $level;
+    }
+
+    /**
+     * Widen the shared park window every worker reading this file honours.
+     *
+     * The level climbs (bounded by $levelCap) and the window can only grow
+     * — max of the stored expiry and now + parkMs — so one worker's park
+     * is never shortened by another worker's smaller, later signal.
+     *
+     * @return bool False when the state could not be written (unavailable).
+     */
+    public function noteRateLimitedMs(int $parkMs, int $levelCap, int $nowMs): bool
+    {
+        /** @var bool|null $ok */
+        $ok = $this->transact(
+            static function (array $state) use ($parkMs, $levelCap, $nowMs): array {
+                $state['nextSlotMs'] = self::freshOr($state['nextSlotMs'], $nowMs) ?? $nowMs;
+                $windowMs = self::freshOr($state['backoffUntilMs'], $nowMs);
+                $state['backoffLevel'] = min($state['backoffLevel'] + 1, $levelCap);
+                $untilMs = $nowMs + $parkMs;
+                if ($windowMs === null || $windowMs < $untilMs) {
+                    $windowMs = $untilMs;
+                }
+                $state['backoffUntilMs'] = $windowMs;
+
+                return [$state, true];
+            }
+        );
+
+        return $ok === true;
+    }
+
+    /**
+     * Clear the shared park window and level after a genuine success — the
+     * same shape the per-process law accepts (a 200 WITH a delivered body,
+     * decided in MusicBrainzApi::observeRateSignals(); nothing else calls
+     * this). The next-slot stamp is deliberately NOT rewound: the bucket
+     * owes the rate it already awarded, success or not.
+     *
+     * @return bool False when the state could not be written (unavailable).
+     */
+    public function noteSuccess(): bool
+    {
+        /** @var bool|null $ok */
+        $ok = $this->transact(
+            static function (array $state): array {
+                $state['backoffLevel'] = 0;
+                $state['backoffUntilMs'] = null;
+
+                return [$state, true];
+            }
+        );
+
+        return $ok === true;
+    }
+
+    /**
+     * Read-only snapshot of the shared state, or null when the file is
+     * unreachable.
+     *
+     * @internal — tests only; no production consumer may bind on it.
+     *
+     * @return array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int}|null
+     */
+    public function stateForTesting(): ?array
+    {
+        /** @var array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int}|null $state */
+        $state = $this->transact(
+            static fn (array $state): array => [null, $state]
+        );
+
+        return $state;
+    }
+
+    /**
+     * Drop the shared state file (test/embedder reset). A missing file is
+     * an honest no-op; a file that refuses to die reports false.
+     */
+    public function clear(): bool
+    {
+        if (!file_exists($this->statePath)) {
+            return true;
+        }
+
+        return @unlink($this->statePath);
+    }
+
+    /**
+     * Run one exclusive-locked read-modify-write over the state file.
+     *
+     * The whole section — open, flock(LOCK_EX), decode, mutate, encode,
+     * write — holds one file handle, so the lock drops automatically at
+     * fclose even if this process dies mid-section. The lock is BLOCKING on
+     * purpose: every critical section is a microsecond-scale small-file
+     * rewrite, and a non-blocking arm would report "unavailable" under
+     * perfectly ordinary contention, silently switching the aggregate cap
+     * off exactly when several workers are busiest.
+     *
+     * @param \Closure(State): array{0: State|null, 1: mixed} $mutator
+     *        Receives the decoded state and returns [newStateOrNull, result];
+     *        a null newState skips the write-back (read-only or refused op).
+     *
+     * @return mixed The mutator's result, or null when the transaction could
+     *               not run (open/lock/read/write failure) — the unavailable
+     *               signal every public method degrades on.
+     */
+    private function transact(\Closure $mutator): mixed
+    {
+        $handle = @fopen($this->statePath, 'c+');
+        if ($handle === false) {
+            return null;
+        }
+
+        if (!@flock($handle, LOCK_EX)) {
+            fclose($handle);
+
+            return null;
+        }
+
+        $state = self::decodeState($handle);
+        [$newState, $result] = $mutator($state);
+
+        if ($newState !== null && !self::writeState($handle, $newState)) {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+
+            return null;
+        }
+
+        flock($handle, LOCK_UN);
+        fclose($handle);
+
+        return $result;
+    }
+
+    /**
+     * A stamp is fresh when it lies no further ahead of $nowMs than the
+     * self-heal horizon; stale (or absent) stamps collapse to null.
+     */
+    private static function freshOr(?int $stampMs, int $nowMs): ?int
+    {
+        return $stampMs !== null && $stampMs <= $nowMs + self::STALE_HORIZON_MS
+            ? $stampMs
+            : null;
+    }
+
+    /**
+     * Decode the state file, treating absent, unreadable, foreign or
+     * half-written bytes as the empty state (self-heal on next write).
+     *
+     * @param resource $handle
+     *
+     * @return array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int}
+     */
+    private static function decodeState($handle): array
+    {
+        $empty = ['nextSlotMs' => 0, 'backoffUntilMs' => null, 'backoffLevel' => 0];
+
+        rewind($handle);
+        $raw = stream_get_contents($handle);
+        if (!is_string($raw) || $raw === '') {
+            return $empty;
+        }
+
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            return $empty;
+        }
+
+        $nextSlotMs = $decoded['nextSlotMs'] ?? null;
+        $backoffLevel = $decoded['backoffLevel'] ?? null;
+        $backoffUntilMs = $decoded['backoffUntilMs'] ?? null;
+        if (
+            !is_int($nextSlotMs)
+            || !is_int($backoffLevel)
+            || ($backoffUntilMs !== null && !is_int($backoffUntilMs))
+        ) {
+            return $empty;
+        }
+
+        return [
+            'nextSlotMs' => $nextSlotMs,
+            'backoffUntilMs' => $backoffUntilMs,
+            'backoffLevel' => $backoffLevel,
+        ];
+    }
+
+    /**
+     * Rewrite the whole state under the held lock.
+     *
+     * @param resource $handle
+     * @param array{nextSlotMs: int, backoffUntilMs: int|null, backoffLevel: int} $state
+     */
+    private static function writeState($handle, array $state): bool
+    {
+        $json = json_encode($state);
+        if ($json === false) {
+            return false;
+        }
+
+        rewind($handle);
+        if (ftruncate($handle, 0) === false) {
+            return false;
+        }
+
+        return fwrite($handle, $json) === strlen($json);
+    }
+}

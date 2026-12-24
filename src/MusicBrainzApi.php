@@ -25,18 +25,24 @@ use Psr\Log\NullLogger;
  * to MusicBrainz are bounded to prevent overwhelming the server. Falls back to
  * per-instance rate limiting in non-coroutine contexts (CLI, testing).
  *
- * Multi-process honesty (M-MUSICBRAINZ-10): all pacing here is per-process,
- * while MusicBrainz's ~1 req/s etiquette is enforced per IP. A resident
- * server runs several worker processes; if more than one actively enriches at
- * once, the aggregate IP rate multiplies accordingly. The shipped posture is
- * single-enrichment-worker: enrichment is driven by the queue drain, not by
- * every worker. The settings layer additionally bounds the API pacing delay
- * between MusicBrainzSettings::MIN_RATE_LIMIT_DELAY_MS (1000 ms — a
- * misconfigured `rate_limit_delay` cannot burst through the client's own
- * layer) and MAX_RATE_LIMIT_DELAY_MS (60000 ms, M-MUSICBRAINZ-39 — the same
- * typo cannot park the pipeline forever). Cross-process token-bucket
- * coordination is not implemented and is the honest residual if this plugin
- * ever runs multi-worker drains.
+ * Multi-process law (M-MUSICBRAINZ-10, enforced by S-mb-002): MusicBrainz's
+ * ~1 req/s etiquette is per IP, and a resident server runs several worker
+ * processes. The shipped plugin therefore wires every API with a
+ * {@see SharedRateLedger} — one flock-guarded state file per machine
+ * through which every process reserves its pacing slots and honours one
+ * rate-limit park window. With N workers contending, the shared token
+ * bucket caps the AGGREGATE to the configured rate (each awarded slot
+ * lands one delay after the previous one across all processes), and a
+ * 429/503 backoff learned by one worker is observed by the rest — the
+ * window and the escalation level live in the file, not in one process.
+ * The settings layer additionally bounds the API pacing delay between
+ * MusicBrainzSettings::MIN_RATE_LIMIT_DELAY_MS (1000 ms — a misconfigured
+ * `rate_limit_delay` cannot burst through the client's own layer) and
+ * MAX_RATE_LIMIT_DELAY_MS (60000 ms, M-MUSICBRAINZ-39 — the same typo
+ * cannot park the pipeline forever). A directly constructed client without
+ * a ledger (CLI, tests) keeps the honest per-process pacing the statics
+ * below implement, and when the shared file is unreachable every client
+ * degrades to that per-process path rather than failing the leg.
  *
  * @package Phlix\Plugin\MusicBrainz
  */
@@ -222,6 +228,15 @@ final class MusicBrainzApi
     private $clock;
 
     /**
+     * S-mb-002: cross-process pacing ledger (shared token bucket + shared
+     * backoff window through one flock-guarded file). Null means pure
+     * per-process pacing — the honest fallback shape a directly constructed
+     * client keeps, and what every client degrades to when the shared file
+     * is unreachable.
+     */
+    private ?SharedRateLedger $rateLedger;
+
+    /**
      * phlix-musicbrainz-003: true when no test seam replaced the sleeper,
      * i.e. the production sleeper would raw-usleep a multi-second park
      * outside a coroutine and freeze the whole worker. The refuse guard in
@@ -323,12 +338,18 @@ final class MusicBrainzApi
         int $rateLimitDelay = 1100,
         ?LoggerInterface $logger = null,
         ?callable $sleeper = null,
-        ?callable $clock = null
+        ?callable $clock = null,
+        ?SharedRateLedger $rateLedger = null
     ) {
         $this->httpClient = $httpClient ?? new HttpClient();
         $this->userAgent = MusicBrainzSettings::parseUserAgent($userAgent);
         $this->rateLimitDelay = MusicBrainzSettings::parseRateLimitDelay($rateLimitDelay, 0);
         $this->logger = $logger ?? new NullLogger();
+        // S-mb-002: an explicit ledger is a test seam (two actors, one
+        // shared file); production wiring passes the machine-wide default
+        // from MusicBrainzPlugin::buildApi(). A directly constructed client
+        // keeps pure per-process pacing.
+        $this->rateLedger = $rateLedger;
         // Seam used only by tests that must observe a backoff park without
         // burning wall-clock seconds; production always sleeps for real.
         $this->usesBlockingDefaultSleeper = $sleeper === null;
@@ -353,6 +374,61 @@ final class MusicBrainzApi
     }
 
     /**
+     * Name of the machine-wide shared pacing file the default ledger uses
+     * (S-mb-002): the one state every worker process on this machine
+     * contends for. Lives in the system temp dir because the constraint it
+     * guards (MusicBrainz's per-IP etiquette) is exactly machine-scoped.
+     */
+    public const SHARED_STATE_FILENAME = 'phlix-musicbrainz-rate.json';
+
+    /**
+     * Path the {@see self::defaultRateLedger()} resolves to, or null for
+     * pure per-process pacing. Process-wide so an embedder can point the
+     * whole fleet at one file (or, with null, opt every default-ledger
+     * client out of cross-process pacing); production wiring never calls
+     * this setter.
+     */
+    private static ?string $defaultLedgerPath = null;
+
+    /**
+     * Resolve the machine-wide default ledger: the first call (in any
+     * process) stamps the path into the system temp dir, and every later
+     * default client shares that one file.
+     */
+    public static function defaultRateLedger(): SharedRateLedger
+    {
+        if (self::$defaultLedgerPath === null) {
+            self::$defaultLedgerPath = rtrim(sys_get_temp_dir(), '/') . '/' . self::SHARED_STATE_FILENAME;
+        }
+
+        return new SharedRateLedger(self::$defaultLedgerPath);
+    }
+
+    /**
+     * Override the machine-wide default ledger path (test/embedder seam).
+     * Null restores the pure per-process posture for every client built
+     * without an explicit ledger.
+     *
+     * @internal — no production consumer may bind on it.
+     */
+    public static function setDefaultRateLedgerPathForTesting(?string $path): void
+    {
+        self::$defaultLedgerPath = $path;
+    }
+
+    /**
+     * Replace this client's pacing ledger after construction (test seam,
+     * S-mb-002). Null degrades the client back to per-process pacing.
+     *
+     * @internal — no production consumer may bind on it; the plugin's own
+     *           suite uses it to point two actors at one scratch file.
+     */
+    public function setRateLedgerForTesting(?SharedRateLedger $ledger): void
+    {
+        $this->rateLedger = $ledger;
+    }
+
+    /**
      * Reset all process-wide pacing/cache state.
      *
      * The backoff window, ETag memo, negative memo, cover memo and result
@@ -360,7 +436,10 @@ final class MusicBrainzApi
      * matching how a resident worker shares one MusicBrainz identity across
      * plugin instances). Tests
      * — and any embedder needing a clean slate after a config change — call
-     * this to drop inherited state.
+     * this to drop inherited state. The cross-process ledger's state is
+     * machine-wide and survives this call on purpose: clearing it here
+     * would let one test process rewind the pacing every other worker is
+     * honouring; tests drop the file itself via {@see SharedRateLedger::clear()}.
      */
     public static function clearProcessState(): void
     {
@@ -373,6 +452,7 @@ final class MusicBrainzApi
         self::$coverMemo = [];
         self::$resultMemo = [];
         self::$resultMemoBytes = 0;
+        self::$defaultLedgerPath = null;
     }
 
     /**
@@ -390,7 +470,8 @@ final class MusicBrainzApi
      *     nextSlotHrMs: int|null,
      *     backoffUntilHrMs: int|null,
      *     backoffLevel: int,
-     *     limiterFreeTokens: int|null
+     *     limiterFreeTokens: int|null,
+     *     sharedLedgerPath: string|null
      * }
      */
     public static function processStateForTesting(): array
@@ -417,6 +498,7 @@ final class MusicBrainzApi
             'backoffUntilHrMs' => self::$backoffUntilHrMs,
             'backoffLevel' => self::$backoffLevel,
             'limiterFreeTokens' => $freeTokens,
+            'sharedLedgerPath' => self::$defaultLedgerPath,
         ];
     }
 
@@ -834,7 +916,13 @@ final class MusicBrainzApi
         }
 
         if ($response->isRateLimited()) {
-            self::$backoffLevel = min(self::$backoffLevel + 1, self::MAX_BACKOFF_LEVEL);
+            // S-mb-002: with a ledger the escalation ladder is shared —
+            // climb from the machine-wide level, so a second worker's 429
+            // widens the FIRST worker's window instead of starting its own
+            // climb from zero. An unreachable ledger reports null and the
+            // per-process level keeps the pre-S-mb-002 behavior.
+            $sharedLevel = $this->rateLedger?->backoffLevel();
+            self::$backoffLevel = min(($sharedLevel ?? self::$backoffLevel) + 1, self::MAX_BACKOFF_LEVEL);
 
             $escalatedMs = $this->rateLimitDelay * (2 ** self::$backoffLevel);
             $retryAfter = $response->retryAfterSeconds();
@@ -845,12 +933,22 @@ final class MusicBrainzApi
 
             self::$backoffUntilHrMs = $this->monotonicMs() + $parkMs;
 
+            // The window itself is shared through the ledger: every other
+            // process honours it at its next reservation (the ledger only
+            // ever widens it, so a smaller late signal from one worker can
+            // never shorten another's park).
+            $this->rateLedger?->noteRateLimitedMs($parkMs, self::MAX_BACKOFF_LEVEL, $this->monotonicMs());
+
             return;
         }
 
         if ($response->status === 200 && $response->body !== null) {
             self::$backoffLevel = 0;
             self::$backoffUntilHrMs = null;
+            // A genuine success clears the machine-wide window too — every
+            // worker shares one MusicBrainz identity, so one worker's proof
+            // the service stopped throttling releases the rest.
+            $this->rateLedger?->noteSuccess();
         }
     }
 
@@ -1733,7 +1831,16 @@ final class MusicBrainzApi
 
     /**
      * Apply rate limiting to respect MusicBrainz's 1 req/s limit, plus the
-     * process-wide backoff window a 429/503 opened (M-MUSICBRAINZ-08).
+     * backoff window a 429/503 opened (M-MUSICBRAINZ-08).
+     *
+     * S-mb-002: when a {@see SharedRateLedger} is wired, the slot
+     * reservation happens THERE — in one flock-guarded read-modify-write —
+     * so the bucket caps the AGGREGATE across every process sharing the
+     * file, and a park window opened by any worker is honoured by all of
+     * them. The per-process statics keep serving two roles: coroutines
+     * inside this process reserve through them too (a flock across
+     * coroutine switches would pin a worker thread), and a client with no
+     * ledger — or one whose file is unreachable — paces exactly as before.
      *
      * Uses a monotonic clock (hrtime) so a wall-clock adjustment can neither
      * double the pacing nor skip it. Blocking sleep in non-coroutine context,
@@ -1746,16 +1853,59 @@ final class MusicBrainzApi
      * the production sleeper is an open backoff/Retry-After window — exactly
      * the multi-second worker freeze this finding names. Those exchanges are
      * REFUSED (fail fast into the collapse law's empty result) instead of
-     * raw-uslept, and a refused attempt consumes no slot reservation.
+     * raw-uslept, and a refused attempt consumes no slot reservation. The
+     * shared path applies the same law: the ledger refuses without
+     * consuming, and the caller-facing throw happens before any lock is
+     * held across the sleep.
      */
     private function applyRateLimiting(): void
     {
+        $now = $this->monotonicMs();
+
+        // S-mb-002, shared path: reserve across every process on this
+        // machine. The ledger consumes nothing on a refusal and never
+        // throws for an I/O reason, so 'unavailable' falls through to the
+        // per-process bucket below — degraded pacing, never a hard leg
+        // failure.
+        if ($this->rateLedger !== null) {
+            $outcome = $this->rateLedger->reserveSlotMs($this->rateLimitDelay, $now, $this->rateLimitDelay);
+            if ($outcome['status'] === 'reserved') {
+                if ($outcome['waitMs'] > 0) {
+                    ($this->sleeper)($outcome['waitMs']);
+                }
+
+                return;
+            }
+
+            if ($outcome['status'] === 'refused') {
+                if ($this->usesBlockingDefaultSleeper && !self::inCoroutineContext()) {
+                    throw new \RuntimeException(sprintf(
+                        'MusicBrainz: backoff park of %dms refused outside coroutine context;'
+                        . ' window stays open, caller should retry later',
+                        $outcome['waitMs']
+                    ));
+                }
+
+                // Coroutine (or seam-driven) caller: honour the shared
+                // window by yielding through the sleeper — the ledger
+                // consumed no slot for the refusal, so the next attempt
+                // re-reads the window instead of paying twice.
+                if ($outcome['waitMs'] > 0) {
+                    ($this->sleeper)($outcome['waitMs']);
+                }
+
+                return;
+            }
+
+            // 'unavailable' — the shared file could not be transacted;
+            // degrade to the per-process bucket below, never hard-fail.
+        }
+
         // Reserve the slot BEFORE yielding (MBS-1): read-and-advance of the
         // process-wide next-award stamp has no yield point between them, so
         // overlapping coroutines each claim a distinct slot and stack
         // rateLimitDelay apart instead of all observing the same stale
         // last-dispatch stamp and co-firing after one sleep.
-        $now = $this->monotonicMs();
         $slot = max($now, self::$nextSlotHrMs ?? $now);
 
         if (self::$backoffUntilHrMs !== null && self::$backoffUntilHrMs > $slot) {
