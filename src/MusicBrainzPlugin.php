@@ -14,6 +14,7 @@ namespace Phlix\Plugin\MusicBrainz;
 use Phlix\Media\Library\ItemRepository;
 use Phlix\Media\Library\MediaItem;
 use Phlix\Shared\Events\Library\MediaItemAdded;
+use Phlix\Shared\Metadata\MetadataSourceInterface;
 use Phlix\Shared\Plugin\ConfigurableInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
 use Psr\Container\ContainerInterface;
@@ -65,10 +66,23 @@ use Psr\Log\NullLogger;
  * (registered posture: phlix-server docs/dev/BLOCKING_IO_EXCEPTIONS.md,
  * Exception 21).
  *
+ * ## First-class metadata source
+ *
+ * The entry implements {@see MetadataSourceInterface} alongside the
+ * lifecycle/configurable pair, so the host's `PluginLoader` registers this
+ * plugin into its metadata SourceRegistry on enable — the
+ * `$instance instanceof MetadataSourceInterface` gate — and deregisters it
+ * on disable. The provider registry, the `metadata.provider_priority`
+ * lists, the due-gate and the SourceRateLimiter then see `musicbrainz`
+ * like any built-in source, and consulted writes land in the host's
+ * `metadata_json.plugin_enriched` ledger. The triad is a READ-ONLY
+ * surface: it never persists — enrichment writes stay the throttled
+ * drain's job (see {@see self::persist()}).
+ *
  * @package Phlix\Plugin\MusicBrainz
  * @since 0.1.0
  */
-final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterface
+final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterface, MetadataSourceInterface
 {
     /**
      * Media-item types this plugin enriches. `track` is the concrete
@@ -77,6 +91,15 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      * defensively for library variants.
      */
     private const MUSIC_TYPES = ['track', 'album', 'music', 'audio'];
+
+    /**
+     * Canonical source name — the identity the host keys this source on
+     * in its SourceRegistry, in the `metadata.provider_priority` lists,
+     * and in the `metadata_json.plugin_enriched` ledger stamp. Lowercase
+     * slug, stable for the source's lifetime (it is a persisted
+     * ordering key, per the shared contract).
+     */
+    public const SOURCE_NAME = 'musicbrainz';
 
     private ?ItemRepository $itemRepository = null;
     private LoggerInterface $logger;
@@ -308,6 +331,306 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
         return [
             MediaItemAdded::class => 'onMediaItemAdded',
         ];
+    }
+
+    // -------------------------------------------------------------------------
+    // MetadataSourceInterface (Phlix\Shared\Metadata) — the first-class typed
+    // contract the host PluginLoader registers into its metadata SourceRegistry
+    // on plugin-enable (the `$instance instanceof MetadataSourceInterface`
+    // gate in wire(), deregistered in unwire() for a leak-free cycle). That
+    // registration is what puts `musicbrainz` in front of the provider
+    // registry, the `metadata.provider_priority` lists, the due-gate and the
+    // SourceRateLimiter; consulted writes then land in the host's
+    // `metadata_json.plugin_enriched` ledger. The triad is a READ-ONLY
+    // surface: it never persists — enrichment writes stay the throttled
+    // drain's job (see {@see self::persist()}). Sibling pattern: omdb's
+    // OmdbPlugin implements the same triad on its entry class.
+    // -------------------------------------------------------------------------
+
+    /**
+     * Canonical source name — the identity the host keys this source on in
+     * its SourceRegistry, in the persisted `metadata.provider_priority`
+     * lists, and in the `plugin_enriched` ledger stamp.
+     *
+     * @return non-empty-string Always `musicbrainz` ({@see self::SOURCE_NAME}).
+     */
+    public function sourceName(): string
+    {
+        return self::SOURCE_NAME;
+    }
+
+    /**
+     * Media types this source answers for: the same slugs the enrichment
+     * drain treats as music items ({@see self::MUSIC_TYPES}), every one of
+     * them a member of the host's `media_items.type` vocabulary, so the
+     * registry indexes the source exactly where the plugin enriches.
+     *
+     * @return list<non-empty-string> Always `['track', 'album', 'music', 'audio']`.
+     */
+    public function supportedMediaTypes(): array
+    {
+        return self::MUSIC_TYPES;
+    }
+
+    /**
+     * Search MusicBrainz for releases (albums) matching a free-text query.
+     *
+     * Release-centric by design: the Cover Art Archive — this source's
+     * image leg — is keyed by RELEASE MBID, so the triad's external id is
+     * a release MBID end to end (search → getDetails → getImages all speak
+     * the same identifier). The artist credit rides along as the optional
+     * `overview` descriptor so a host consumer binding only `id` breaks
+     * nothing (the canonical search-row shape's optional-key law).
+     *
+     * Declines WITHOUT HTTP when the plugin is not configured — the same
+     * enabled + contact-URL gate the drain obeys (phlix-musicbrainz-010):
+     * a read surface never dials with a UA MusicBrainz would reject. Each
+     * leg runs through {@see MusicBrainzApi}'s pacing (per-host 1 req/s
+     * budget + machine-wide ledger, S-mb-002), and on the host the
+     * blocking cURL arm rides the registered posture phlix-server
+     * docs/dev/BLOCKING_IO_EXCEPTIONS.md Exception 21 — the same authority
+     * the drain's legs cite.
+     *
+     * @param string               $query   Free-text release/album query.
+     * @param array<string, mixed> $options Only `limit` (int) is honored —
+     *        MusicBrainz release search takes no year or language
+     *        parameter, so every other key is ignored as the contract
+     *        requires.
+     * @return list<array{id: non-empty-string, title: string, overview?: string}>
+     */
+    public function search(string $query, array $options = []): array
+    {
+        $trimmed = trim($query);
+        if ($trimmed === '' || !$this->isConfigured()) {
+            return [];
+        }
+
+        $limit = 25;
+        if (isset($options['limit']) && is_int($options['limit'])) {
+            $limit = $options['limit'];
+        }
+
+        $results = [];
+        foreach ($this->api->searchReleases($trimmed, $limit) as $row) {
+            $id = $row['id'] ?? '';
+            if (!is_string($id) || $id === '') {
+                continue; // a usable external id is mandatory for the host triad
+            }
+            // The row is open-ended mixed (decodeRows() bounds shape, not
+            // per-key types): a non-string title degrades to '' rather
+            // than crossing the host boundary as a cast of unknown bytes.
+            $title = $row['title'] ?? '';
+            if (!is_string($title)) {
+                $title = '';
+            }
+            /** @var array{id: non-empty-string, title: string, overview?: string} $entry */
+            $entry = ['id' => $id, 'title' => $title];
+            $artist = self::artistCreditName($row['artist-credit'] ?? null);
+            if ($artist !== '') {
+                $entry['overview'] = $artist;
+            }
+            $results[] = $entry;
+        }
+
+        return $results;
+    }
+
+    /**
+     * Fetch the metadata record for a release MBID from {@see self::search()}.
+     *
+     * Built BY OMISSION, mirroring the omdb sibling's wire law: a key is
+     * present only when it carries a usable value, so the host's "missing
+     * != present-but-empty" contract survives the hop. A failed lookup or
+     * an unknown id degrades to `[]` — the M-MUSICBRAINZ-04
+     * indistinguishable-null collapse answers "no match" and "could not
+     * ask" the same way here, and never a partially null-filled map.
+     *
+     * @param string               $externalId Release MBID from {@see self::search()}.
+     * @param array<string, mixed> $options    Optional hints; ignored — the
+     *        ws/2 release lookup takes no language parameter.
+     * @return array<string, mixed> Detailed metadata, or `[]` when not found.
+     */
+    public function getDetails(string $externalId, array $options = []): array
+    {
+        if ($externalId === '' || !$this->isConfigured()) {
+            return [];
+        }
+
+        $release = $this->api->getRelease($externalId);
+        if ($release === null) {
+            return [];
+        }
+
+        $out = ['external_ids' => ['musicbrainz' => $externalId]];
+
+        $title = $release['title'] ?? null;
+        if (is_string($title) && trim($title) !== '') {
+            $out['title'] = trim($title);
+        }
+
+        // A ws/2 release date is 'YYYY', 'YYYY-MM' or 'YYYY-MM-DD'. Only a
+        // complete date-shaped value yields a year; anything else leaves
+        // the key absent rather than coercing a fragment.
+        $date = $release['date'] ?? null;
+        if (is_string($date) && preg_match('/^(\d{4})(?:-\d{2}(?:-\d{2})?)?$/', $date, $m) === 1) {
+            $out['year'] = (int) $m[1];
+        }
+
+        $artist = self::artistCreditName($release['artist-credit'] ?? null);
+        if ($artist !== '') {
+            $out['artist'] = $artist;
+        }
+
+        $barcode = $release['barcode'] ?? null;
+        if (is_string($barcode) && trim($barcode) !== '') {
+            $out['barcode'] = trim($barcode);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Fetch Cover Art Archive image URLs for a release MBID.
+     *
+     * All art crosses under the single canonical `poster` group (the host's
+     * display slot for album art — the same group the omdb sibling emits),
+     * ordered front/Primary first. Every URL is network-supplied data and
+     * must pass the cover-art trust gate BEFORE it is handed to the host:
+     * the listing's law (phlix-musicbrainz-002/-012/-032) is that a
+     * poisoned body can name no foreign bytes, and a URL that cannot be
+     * dialed honestly cannot be displayed honestly either. Rows with no
+     * usable URL, or a URL outside the trust set, drop row-by-row; a
+     * source with no honest image returns `[]`, never an empty group.
+     *
+     * @param string $externalId Release MBID from {@see self::search()}.
+     * @return array<string, list<array{url: non-empty-string}>> Images keyed by type.
+     */
+    public function getImages(string $externalId): array
+    {
+        if ($externalId === '' || !$this->isConfigured()) {
+            return [];
+        }
+
+        $rows = $this->api->getCoverArt($externalId);
+        if ($rows === null || $rows === []) {
+            return [];
+        }
+
+        /** @var list<array{url: non-empty-string}> $front */
+        $front = [];
+        /** @var list<array{url: non-empty-string}> $rest */
+        $rest = [];
+        foreach ($rows as $row) {
+            $url = self::coverArtUrl($row);
+            if ($url === null || !self::isTrustedCoverArtUrl($url, $externalId)) {
+                continue;
+            }
+
+            $types = is_array($row['types'] ?? null) ? $row['types'] : [];
+            if (
+                ($row['front'] ?? false) === true
+                || in_array('Front', $types, true)
+                || in_array('Primary', $types, true)
+            ) {
+                $front[] = ['url' => $url];
+            } else {
+                $rest[] = ['url' => $url];
+            }
+        }
+
+        $poster = array_merge($front, $rest);
+        if ($poster === []) {
+            return [];
+        }
+
+        return ['poster' => $poster];
+    }
+
+    /**
+     * Pick the rendition URL to hand the host from one CAA row: the
+     * smallest sufficient thumbnail first (large, then small), falling
+     * back to the full-size original — the same preference law
+     * {@see MusicBrainzApi::getFrontCover()}'s dial leg applies, restated
+     * here for the URL-emission surface (the API's own picker is private
+     * and this step's Files list keeps it untouched).
+     *
+     * @param array<array-key, mixed> $row
+     *
+     * @return non-empty-string|null
+     */
+    private static function coverArtUrl(array $row): ?string
+    {
+        $thumbnails = is_array($row['thumbnails'] ?? null) ? $row['thumbnails'] : [];
+        foreach (['large', 'small'] as $size) {
+            $url = $thumbnails[$size] ?? null;
+            if (is_string($url) && $url !== '') {
+                return $url;
+            }
+        }
+
+        $image = $row['image'] ?? null;
+
+        return is_string($image) && $image !== '' ? $image : null;
+    }
+
+    /**
+     * Cover-art trust gate for a URL about to cross the host boundary.
+     *
+     * Mirrors {@see MusicBrainzApi::isSafeCoverArtUrl()} — pinned https
+     * authority inside the cover-art trust set (coverartarchive.org and
+     * subdomains, or archive.org path-bound to THIS release's own item
+     * directory) — composed from the shared public {@see HttpClient}
+     * predicates so the authority grammar keeps its single source and the
+     * two fences cannot drift apart on what may be dialed or displayed.
+     *
+     * @param non-empty-string $url        Candidate rendition URL (network data).
+     * @param string           $releaseMbid The release the listing was asked for.
+     */
+    private static function isTrustedCoverArtUrl(string $url, string $releaseMbid): bool
+    {
+        $parts = parse_url($url);
+        if (!is_array($parts) || !HttpClient::isPinnedHttpsAuthority($parts)) {
+            return false;
+        }
+
+        $host = strtolower((string) ($parts['host'] ?? ''));
+        if (HttpClient::hostMatchesTrustedDomain($host, 'coverartarchive.org')) {
+            return true;
+        }
+
+        $path = isset($parts['path']) ? (string) $parts['path'] : null;
+
+        return $path !== null
+            && HttpClient::hostMatchesTrustedDomain($host, 'archive.org')
+            && HttpClient::pathIsArchiveOrgItemOf(strtolower($path), $releaseMbid);
+    }
+
+    /**
+     * Flatten a ws/2 `artist-credit` list to a display string ("A, B").
+     *
+     * Non-list shapes and blank members drop member-by-member — the same
+     * degrade-don't-throw law the enrichment parsers follow.
+     *
+     * @param mixed $credit Raw artist-credit value from a ws/2 row or lookup.
+     */
+    private static function artistCreditName(mixed $credit): string
+    {
+        if (!is_array($credit)) {
+            return '';
+        }
+
+        $names = [];
+        foreach ($credit as $leg) {
+            if (!is_array($leg)) {
+                continue;
+            }
+            $name = $leg['name'] ?? null;
+            if (is_string($name) && trim($name) !== '') {
+                $names[] = trim($name);
+            }
+        }
+
+        return implode(', ', $names);
     }
 
     /**
