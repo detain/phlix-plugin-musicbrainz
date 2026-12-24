@@ -59,13 +59,18 @@ final class SharedRateLedger
 {
     /**
      * Largest gap a stored stamp may legitimately have ahead of "now".
-     * Both bounded writers keep it inside this horizon: a park window is
-     * capped at MusicBrainzApi::MAX_BACKOFF_MS (60 s) and one reserved slot
+     * The bounded writers keep it inside this horizon in every ordinary
+     * venue: a park window is capped at MusicBrainzApi::MAX_BACKOFF_MS
+     * (60 s) and one honoured reservation — awarded or billed-refusal —
      * bills at most MAX_RATE_LIMIT_DELAY_MS (60 s) onto the next, so a real
      * award never lies more than 120 s ahead of the clock that wrote it.
-     * Anything further out cannot be reached by the live clock inside that
-     * bound — it is pre-reboot residue or garbage — and is dropped instead
-     * of parking every caller on the machine forever.
+     * (The pathological stack — many actors each billing a 60 s delay past
+     * a 60 s window — can cross the horizon; the stamp then self-heals to
+     * the window edge, which is still honoured, so what is lost is the
+     * extra spacing, never the park itself.) Anything further out cannot be
+     * reached by the live clock inside that bound — it is pre-reboot
+     * residue or garbage — and is dropped instead of parking every caller
+     * on the machine forever.
      */
     public const STALE_HORIZON_MS = 120000;
 
@@ -96,26 +101,45 @@ final class SharedRateLedger
      * so contending actors stack one delay apart instead of co-firing.
      *
      * A refusal (the window lies further out than $maxWaitMs) consumes
-     * nothing: the state is not written, mirroring the per-process law that
-     * a refused attempt does not burn a slot (phlix-musicbrainz-003).
+     * nothing by default: the state is not written, mirroring the
+     * per-process law that a refused attempt does not burn a slot
+     * (phlix-musicbrainz-003). That law serves the caller that DEFERS
+     * (throws); a caller that declares via $billRefusal that it will
+     * HONOUR the refusal by parking and dialing at the window edge has
+     * consumed a request, so the refusal bills its slot in the same
+     * transaction instead — see the parameter docs.
      *
-     * @param int $delayMs   Spacing one reserved slot bills onto the next.
-     * @param int $nowMs     Monotonic millisecond stamp of the caller.
-     * @param int $maxWaitMs Largest park the caller may honour; beyond it the
-     *                     reservation is refused without being consumed.
+     * @param int  $delayMs     Spacing one reserved slot bills onto the next.
+     * @param int  $nowMs       Monotonic millisecond stamp of the caller.
+     * @param int  $maxWaitMs   Largest park the caller may honour; beyond it
+     *                          the reservation is refused.
+     * @param bool $billRefusal Set when the caller will HONOUR a refusal by
+     *                          parking until the window edge and dialing
+     *                          there. The dial is then a consumed request,
+     *                          so the refusal bills its slot inside this
+     *                          same LOCK_EX section (each further parked
+     *                          actor is pushed one delay later instead of
+     *                          co-firing at the edge). Leave false for a
+     *                          caller that throws the refusal away: the
+     *                          phlix-musicbrainz-003 law (a refused attempt
+     *                          consumes nothing) is for deferrals, not for
+     *                          parks that end in a dial.
      *
      * @return array{status: 'reserved'|'refused'|'unavailable', waitMs: int}
      *         'reserved'  — waitMs must elapse before the exchange;
-     *         'refused'   — the window exceeds $maxWaitMs and nothing was
-     *                       consumed (waitMs reports how far out it lies);
+     *         'refused'   — the window exceeds $maxWaitMs (waitMs reports
+     *                       how far out it lies); nothing was consumed
+     *                       unless $billRefusal was set, in which case the
+     *                       honoured park has claimed the slot it will
+     *                       dial on;
      *         'unavailable' — the state file could not be transacted, the
      *                       caller must degrade to per-process pacing.
      */
-    public function reserveSlotMs(int $delayMs, int $nowMs, int $maxWaitMs): array
+    public function reserveSlotMs(int $delayMs, int $nowMs, int $maxWaitMs, bool $billRefusal = false): array
     {
         /** @var array{status: 'reserved'|'refused', waitMs: int}|null $outcome */
         $outcome = $this->transact(
-            static function (array $state) use ($delayMs, $nowMs, $maxWaitMs): array {
+            static function (array $state) use ($delayMs, $nowMs, $maxWaitMs, $billRefusal): array {
                 $nextSlotMs = self::freshOr($state['nextSlotMs'], $nowMs) ?? $nowMs;
                 $windowMs = self::freshOr($state['backoffUntilMs'], $nowMs);
 
@@ -126,7 +150,19 @@ final class SharedRateLedger
 
                 $waitMs = $slot - $nowMs;
                 if ($waitMs > $maxWaitMs) {
-                    return [null, ['status' => 'refused', 'waitMs' => $waitMs]];
+                    if (!$billRefusal) {
+                        return [null, ['status' => 'refused', 'waitMs' => $waitMs]];
+                    }
+
+                    // S-mb-002 r1: the caller declared it will park to this
+                    // edge and DIAL there, so this exchange consumes a slot
+                    // exactly like an award — bill it before returning, or
+                    // every actor parked behind one window wakes at the same
+                    // instant and co-fires unbilled.
+                    $state['nextSlotMs'] = $slot + $delayMs;
+                    $state['backoffUntilMs'] = $windowMs;
+
+                    return [$state, ['status' => 'refused', 'waitMs' => $waitMs]];
                 }
 
                 // Persist the clamped bucket state alongside the award, so a

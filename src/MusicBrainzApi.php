@@ -382,32 +382,62 @@ final class MusicBrainzApi
     public const SHARED_STATE_FILENAME = 'phlix-musicbrainz-rate.json';
 
     /**
-     * Path the {@see self::defaultRateLedger()} resolves to, or null for
-     * pure per-process pacing. Process-wide so an embedder can point the
-     * whole fleet at one file (or, with null, opt every default-ledger
-     * client out of cross-process pacing); production wiring never calls
-     * this setter.
+     * Environment override for the default ledger's state path
+     * (S-mb-002 r1). The path is resolved from the venue, not baked into a
+     * hard-coded temp-dir constant, so a test run (or any embedder that
+     * must not touch the machine-wide file) points the whole process at
+     * scratch through the environment. Unset — the production posture —
+     * and the temp-dir default below stands.
+     */
+    public const RATE_STATE_PATH_ENV = 'PHLIX_MUSICBRAINZ_RATE_STATE';
+
+    /**
+     * Path the {@see self::defaultRateLedger()} resolves to, or null to
+     * re-resolve it from the venue (see {@see self::resolveDefaultRateStatePath()}).
+     * Process-wide so an embedder can point the whole fleet at one file;
+     * production wiring never calls this setter.
      */
     private static ?string $defaultLedgerPath = null;
 
     /**
      * Resolve the machine-wide default ledger: the first call (in any
-     * process) stamps the path into the system temp dir, and every later
-     * default client shares that one file.
+     * process) stamps the venue-resolved path, and every later default
+     * client shares that one file.
      */
     public static function defaultRateLedger(): SharedRateLedger
     {
         if (self::$defaultLedgerPath === null) {
-            self::$defaultLedgerPath = rtrim(sys_get_temp_dir(), '/') . '/' . self::SHARED_STATE_FILENAME;
+            self::$defaultLedgerPath = self::resolveDefaultRateStatePath();
         }
 
         return new SharedRateLedger(self::$defaultLedgerPath);
     }
 
     /**
-     * Override the machine-wide default ledger path (test/embedder seam).
-     * Null restores the pure per-process posture for every client built
-     * without an explicit ledger.
+     * Where the default ledger's state lives: the
+     * {@see self::RATE_STATE_PATH_ENV} override when the venue sets one,
+     * otherwise the machine-wide temp-dir file. Read on every resolution
+     * (and {@see self::clearProcessState()} drops the memo), so a test run
+     * that installs a scratch path is never writing the file the resident
+     * fleet is pacing against — the machine-wide state is only ever touched
+     * by processes that actually serve MusicBrainz.
+     */
+    private static function resolveDefaultRateStatePath(): string
+    {
+        $override = getenv(self::RATE_STATE_PATH_ENV);
+        if (is_string($override) && $override !== '') {
+            return $override;
+        }
+
+        return rtrim(sys_get_temp_dir(), '/') . '/' . self::SHARED_STATE_FILENAME;
+    }
+
+    /**
+     * Pin the default ledger path for this process (test/embedder seam).
+     * Null drops the pin so the next resolution re-reads the venue — the
+     * {@see self::RATE_STATE_PATH_ENV} override, else the machine-wide
+     * temp-dir file (a client built WITHOUT any ledger is how a process
+     * opts out of cross-process pacing, not a null path here).
      *
      * @internal — no production consumer may bind on it.
      */
@@ -1837,10 +1867,12 @@ final class MusicBrainzApi
      * reservation happens THERE — in one flock-guarded read-modify-write —
      * so the bucket caps the AGGREGATE across every process sharing the
      * file, and a park window opened by any worker is honoured by all of
-     * them. The per-process statics keep serving two roles: coroutines
-     * inside this process reserve through them too (a flock across
-     * coroutine switches would pin a worker thread), and a client with no
-     * ledger — or one whose file is unreachable — paces exactly as before.
+     * them. Coroutines reserve through the file exactly like processes do:
+     * no lock is ever held across a sleep (the transaction closes its
+     * handle before returning), so there is no worker-thread pinning to
+     * avoid. The per-process statics therefore serve only the two honest
+     * fallbacks: a client built with no ledger, and one whose shared file
+     * is unreachable — both pace exactly as before.
      *
      * Uses a monotonic clock (hrtime) so a wall-clock adjustment can neither
      * double the pacing nor skip it. Blocking sleep in non-coroutine context,
@@ -1853,22 +1885,36 @@ final class MusicBrainzApi
      * the production sleeper is an open backoff/Retry-After window — exactly
      * the multi-second worker freeze this finding names. Those exchanges are
      * REFUSED (fail fast into the collapse law's empty result) instead of
-     * raw-uslept, and a refused attempt consumes no slot reservation. The
-     * shared path applies the same law: the ledger refuses without
-     * consuming, and the caller-facing throw happens before any lock is
-     * held across the sleep.
+     * raw-uslept, and a thrown refusal consumes no slot on either path. A
+     * refusal the caller CAN honour — a coroutine yield, or a seam-driven
+     * park — ends in a dial, so it bills its slot up front: on the shared
+     * path inside the same transaction (the ledger's $billRefusal arm), and
+     * on the per-process path by the pre-sleep advance below. Without that
+     * billing, every actor parked behind one window would wake at its edge
+     * and co-fire unbilled (S-mb-002 r1). The caller-facing throw happens
+     * before any lock is held across the sleep.
      */
     private function applyRateLimiting(): void
     {
         $now = $this->monotonicMs();
 
         // S-mb-002, shared path: reserve across every process on this
-        // machine. The ledger consumes nothing on a refusal and never
-        // throws for an I/O reason, so 'unavailable' falls through to the
-        // per-process bucket below — degraded pacing, never a hard leg
-        // failure.
+        // machine. The ledger never throws for an I/O reason, so
+        // 'unavailable' falls through to the per-process bucket below —
+        // degraded pacing, never a hard leg failure. A refusal is thrown
+        // only when the blocking production sleeper would freeze the
+        // worker outside a coroutine; everywhere else it is honoured by
+        // parking to the window edge and dialing, so the reservation is
+        // told to bill the refused slot (see the 003 law above).
         if ($this->rateLedger !== null) {
-            $outcome = $this->rateLedger->reserveSlotMs($this->rateLimitDelay, $now, $this->rateLimitDelay);
+            $honoursRefusal = !($this->usesBlockingDefaultSleeper && !self::inCoroutineContext());
+
+            $outcome = $this->rateLedger->reserveSlotMs(
+                $this->rateLimitDelay,
+                $now,
+                $this->rateLimitDelay,
+                $honoursRefusal
+            );
             if ($outcome['status'] === 'reserved') {
                 if ($outcome['waitMs'] > 0) {
                     ($this->sleeper)($outcome['waitMs']);
@@ -1878,7 +1924,7 @@ final class MusicBrainzApi
             }
 
             if ($outcome['status'] === 'refused') {
-                if ($this->usesBlockingDefaultSleeper && !self::inCoroutineContext()) {
+                if (!$honoursRefusal) {
                     throw new \RuntimeException(sprintf(
                         'MusicBrainz: backoff park of %dms refused outside coroutine context;'
                         . ' window stays open, caller should retry later',
@@ -1887,9 +1933,9 @@ final class MusicBrainzApi
                 }
 
                 // Coroutine (or seam-driven) caller: honour the shared
-                // window by yielding through the sleeper — the ledger
-                // consumed no slot for the refusal, so the next attempt
-                // re-reads the window instead of paying twice.
+                // window by yielding through the sleeper. The refusal was
+                // billed inside the reservation, so this park's dial owns
+                // its slot and the next actor stacks one delay behind it.
                 if ($outcome['waitMs'] > 0) {
                     ($this->sleeper)($outcome['waitMs']);
                 }

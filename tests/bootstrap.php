@@ -13,6 +13,34 @@ declare(strict_types=1);
 require_once __DIR__ . '/../vendor/autoload.php';
 
 /**
+ * Suite-scoped home for the machine-wide shared pacing file (S-mb-002 r1).
+ *
+ * MusicBrainzPlugin::buildApi() wires every plugin-built client onto the
+ * default SharedRateLedger, whose path resolves from the venue
+ * (MusicBrainzApi::RATE_STATE_PATH_ENV). Without an override here, any test
+ * that drives a real pacing leg transacts the ONE temp-dir file the whole
+ * machine shares: the suite would stack slots against other processes, and
+ * a window another process legitimately left there (backoffUntilMs in the
+ * future) makes the refused park throw, the collapse law swallows it and
+ * legs silently stop dialing — order- and host-coupled failures on a box
+ * where lanes run suites in parallel. Point the run at a private scratch
+ * file instead; the production posture (unset env → temp-dir file) is
+ * untouched.
+ */
+$suiteRateStatePath = sprintf(
+    '%s/%s-%d-%s.json',
+    sys_get_temp_dir(),
+    'phlix-musicbrainz-rate-suite',
+    getmypid(),
+    bin2hex(random_bytes(4))
+);
+putenv(Phlix\Plugin\MusicBrainz\MusicBrainzApi::RATE_STATE_PATH_ENV . '=' . $suiteRateStatePath);
+register_shutdown_function(static function () use ($suiteRateStatePath): void {
+    @unlink($suiteRateStatePath);
+});
+unset($suiteRateStatePath);
+
+/**
  * Stub for host-supplied Phlix\Media\Library\ItemRepository class.
  *
  * The real ItemRepository lives in the Phlix server and is not part of this

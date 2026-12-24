@@ -662,12 +662,14 @@ final class MusicBrainzPlugin implements LifecycleInterface, ConfigurableInterfa
      *
      * S-mb-002: the machine-wide {@see SharedRateLedger} is wired here too.
      * Every worker process of a resident server builds its API through this
-     * method, and every build resolves the SAME temp-dir state file, so the
-     * ~1 req/s etiquette is enforced per IP across processes — the shared
-     * token bucket caps the aggregate drain rate, and a 429 window opened
-     * by one worker parks the rest. A directly constructed MusicBrainzApi
-     * (CLI, tests) keeps the per-process pacing; the ledger degrades to it
-     * on its own whenever the shared file is unreachable.
+     * method, and every build resolves the SAME venue state file (the
+     * machine-wide temp-dir file, or the PHLIX_MUSICBRAINZ_RATE_STATE
+     * override — S-mb-002 r1 keeps test runs out of the fleet's file), so
+     * the ~1 req/s etiquette is enforced per IP across processes — the
+     * shared token bucket caps the aggregate drain rate, and a 429 window
+     * opened by one worker parks the rest. A directly constructed
+     * MusicBrainzApi (CLI, tests) keeps the per-process pacing; the ledger
+     * degrades to it on its own whenever the shared file is unreachable.
      */
     private function buildApi(): MusicBrainzApi
     {
